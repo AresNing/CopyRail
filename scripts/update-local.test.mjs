@@ -143,6 +143,20 @@ test('refuses symlink destinations before staging', async t => {
   assert.equal(await read(source), 'new');
 });
 
+test('the build snapshot includes the keyboard lint workflow and detects changes to it', async t => {
+  const { parent } = await fixture(t);
+  execFileSync('git', ['init', '--quiet'], { cwd: parent });
+  const workflow = '.github/workflows/ci.yml';
+  await mkdir(join(parent, '.github/workflows'), { recursive: true });
+  await writeFile(join(parent, workflow), 'name: checks');
+  await withSnapshot(parent, async (work, checkSources) => {
+    assert.equal(await readFile(join(work, workflow), 'utf8'), 'name: checks');
+    await checkSources();
+    await writeFile(join(parent, workflow), 'name: changed');
+    await assert.rejects(checkSources(), /Source changed/);
+  });
+});
+
 test('the snapshot includes new source, excludes stale build outputs and cleans up on failure', async t => {
   const { parent } = await fixture(t);
   execFileSync('git', ['init', '--quiet'], { cwd: parent });

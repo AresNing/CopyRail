@@ -153,6 +153,7 @@ async function sourceDigest(project, work) {
   const files = execFileSync('git', [
     'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--',
     'apps/desktop', 'crates', 'scripts', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'rustfmt.toml',
+    '.github/workflows/ci.yml', // Read by keyboard-lint.test.mjs inside the snapshot.
   ], { cwd: project, encoding: 'utf8' }).split('\0').filter(Boolean);
   const digest = createHash('sha256');
   for (const file of files.sort()) {
