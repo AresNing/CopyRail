@@ -19,11 +19,17 @@ for (const layout of [[], ['--compact']]) {
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
-  assert.ifError(result.error);
-  const log = result.stderr;
-  assert.equal(result.status, 0, log.slice(-2000));
-  assert.ok(log.includes('Native UI test layout: compact=' + Boolean(layout.length) + ' pdf=false'));
-  assert.equal(log.match(/^Native UI test denied command: restore_clip$/gm)?.length, 1);
-  assert.match(log, /^Native rail keyboard passed$/m);
-  console.log('AppKit keyboard passed', layout.length ? 'compact' : 'expanded');
+  const mode = layout.length ? 'compact' : 'expanded';
+  const log = result.stderr ?? '';
+  const context = [
+    `Native keyboard (${mode}) status=${result.status} signal=${result.signal}`,
+    result.error?.message,
+    ...log.split(/\r?\n/).filter(line => /Native UI test|Native rail keyboard|Keyboard state|CopyRail could not/.test(line)).slice(-20),
+  ].filter(Boolean).join('\n');
+  if (result.error || result.status !== 0 || !log.includes('Native rail keyboard passed')
+      || log.includes('Native rail keyboard failed:')) {
+    throw new Error(context + '\n' + log.slice(-2000));
+  }
+  assert.ok(log.includes('Native UI test layout: compact=' + Boolean(layout.length) + ' pdf=false'), context);
+  console.log('AppKit keyboard passed', mode);
 }

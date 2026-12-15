@@ -182,6 +182,11 @@ fn run_with_profile(native_test: Option<Arc<native_test::NativeTestProfile>>) {
                 eprintln!("Native UI test command: {}", invoke.message.command());
             }
             if isolated && !native_test::allows_command(invoke.message.command()) {
+                #[cfg(all(debug_assertions, target_os = "macos"))]
+                native_keyboard_test::observe_denial(
+                    invoke.message.command(),
+                    invoke.message.payload(),
+                );
                 eprintln!(
                     "Native UI test denied command: {}",
                     invoke.message.command()
