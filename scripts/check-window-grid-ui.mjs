@@ -28,18 +28,31 @@ await withCompiledUiTest(async ({ page, evaluate, waitFor, fixture, screenshot, 
     })()`);
     const before = await metrics();
     assert.equal(before.width, 196);
-    for (const width of [1439, 1440, 1439]) {
+    for (const [width, phase] of [[1439, 'resize'], [1440, 'ready'], [1439, 'blur']]) {
       await key(' ', 'Space', 32);
       await waitFor(`document.querySelector('.preview-text') && window.previewFrameFixture.open`);
+      const calls = await evaluate('window.previewFrameFixture.calls.length');
       await page('Emulation.setDeviceMetricsOverride', { width: width===1439?959:960, height: 759, deviceScaleFactor: scale, mobile: false });
+      // Keep the immediate resize race, and also exercise Escape after the
+      // preview receives focus and after the browser drops it to the body.
+      if (phase !== 'resize') {
+        await waitFor(`document.activeElement?.matches('.workspace-ready > .preview-overlay')`);
+      }
+      if (phase === 'blur') {
+        await evaluate('document.activeElement.blur()');
+        assert.equal(await evaluate('document.activeElement === document.body'), true);
+      }
       await key('Escape', 'Escape', 27);
-      await waitFor(`!document.querySelector('.preview-overlay') && !window.previewFrameFixture.open && document.activeElement?.id==='history-results'`);
+      await waitFor(`!document.querySelector('.preview-overlay')`);
+      await waitFor(`!window.previewFrameFixture.open`);
+      await waitFor(`document.activeElement?.id==='history-results'`);
+      assert.deepEqual(await evaluate(`window.previewFrameFixture.calls.slice(${calls})`), [false], phase);
       await page('Emulation.setDeviceMetricsOverride', { width, height: 248, deviceScaleFactor: scale, mobile: false });
       await waitFor(`window.innerWidth===${width}`);
       const after = await metrics();
       assert.deepEqual(after, before, 'native grid changes must not resize cards, typography, selection or data');
       assert.equal(await evaluate(`document.documentElement.scrollWidth <= window.innerWidth`), true);
-      results.push({ scale, width, card: after });
+      results.push({ scale, width, phase, card: after });
     }
     await screenshot(`window-grid-${scale}x.png`);
   }

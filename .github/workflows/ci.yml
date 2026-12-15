@@ -51,6 +51,8 @@ jobs:
         run: node --test scripts/*.test.mjs
       - name: Check rail keyboard routes in compiled WASM
         run: node scripts/check-keyboard-ui.mjs
+      - name: Check Escape and focus after preview resize at 1x and 2x
+        run: node scripts/check-window-grid-ui.mjs
       - name: Check AppKit and WebKit keyboard delivery with synthetic history
         timeout-minutes: 12
         run: node scripts/check-native-keyboard.mjs

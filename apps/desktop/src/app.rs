@@ -2068,6 +2068,31 @@ pub fn App() -> impl IntoView {
             }
         });
     });
+    // During embedded preview resize the browser can drop focus to body.
+    // That Escape never bubbles through <main>. Leave focused controls and
+    // detached workspaces on their usual keyboard routes.
+    if !auxiliary && !native_rail {
+        let escape = window_event_listener(ev::keydown, move |event| {
+            if event.key() == "Escape"
+                && !event.default_prevented()
+                && !event.is_composing()
+                && !(event.ctrl_key() && event.alt_key())
+                && preview_visible.get_untracked()
+                && !content_editor_open.get_untracked()
+                && !settings_open.get_untracked()
+                && !context_menu_open.get_untracked()
+                && card_press.get_untracked().is_none()
+                && event
+                    .target()
+                    .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                    .is_some_and(|element| element.tag_name() == "BODY")
+            {
+                event.prevent_default();
+                close_preview.run(());
+            }
+        });
+        on_cleanup(move || escape.remove());
+    }
     // The rail owns selection/query/queue. The auxiliary owns persistent settings
     // drafts and renders just the current item, never a second history list.
     let workspace_snapshot = RwSignal::new(WorkspaceSnapshot::default());
