@@ -186,6 +186,7 @@ async function build(work, destination, checkSources) {
   const scripts = (await readdir(join(work, 'scripts'))).sort();
   run(work, process.execPath, '--test', ...scripts.filter(n => n.endsWith('.test.mjs')).map(n => 'scripts/' + n));
   run(work, './scripts/build-release.sh', '--verify');
+  run(work, process.execPath, 'scripts/check-native-keyboard.mjs');
   const checks = scripts.filter(name => /^check-.*-ui\.mjs$/.test(name));
   assert.ok(checks.length > 0, 'No compiled UI tests found');
   for (const name of checks) run(work, process.execPath, 'scripts/' + name);

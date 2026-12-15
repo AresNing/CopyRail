@@ -56,6 +56,8 @@ mod tests {
 
     #[test]
     fn navigation_is_bounded_and_home_end_cover_loaded_results() {
+        assert_eq!(navigation_index("ArrowRight", 0, 8, false), Some(1));
+        assert_eq!(navigation_index("ArrowLeft", 1, 8, false), Some(0));
         assert_eq!(navigation_index("Home", 4, 8, false), Some(0));
         assert_eq!(navigation_index("End", 4, 8, false), Some(7));
         assert_eq!(navigation_index("ArrowLeft", 0, 8, false), Some(0));

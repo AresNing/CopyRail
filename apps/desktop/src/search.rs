@@ -1,4 +1,13 @@
 //! Shared, host-testable rules for the actual WASM search interaction.
+pub fn should_focus_results(
+    completed: u64,
+    current: u64,
+    search_interaction: Option<u64>,
+    editing: bool,
+) -> bool {
+    completed == current && search_interaction != Some(current) && !editing
+}
+
 #[cfg(test)]
 use paste_domain::{ContentKind, DeviceId, PinboardId};
 
@@ -42,6 +51,15 @@ pub fn key_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_focus_respects_new_input_and_ignores_stale_callbacks() {
+        assert!(should_focus_results(1, 1, None, false));
+        assert!(!should_focus_results(1, 1, Some(1), false));
+        assert!(!should_focus_results(1, 2, None, false));
+        assert!(should_focus_results(2, 2, Some(1), false));
+        assert!(!should_focus_results(2, 2, None, true));
+    }
 
     #[test]
     fn text_search_is_global_but_dismissal_preserves_the_browsed_board() {

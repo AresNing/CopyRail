@@ -826,7 +826,7 @@ fn on_active_space(window: &WebviewWindow) -> tauri::Result<bool> {
     }
 }
 
-// A floating nonactivating panel stays visible after another app takes focus.
+// A floating panel stays visible after another app takes focus.
 // The shortcut must still dismiss it, without hiding a rail on a different Space.
 fn should_toggle_hide(visible: bool, active_space: bool) -> bool {
     visible && active_space
@@ -933,12 +933,26 @@ pub(crate) fn present_on_current_space(window: &WebviewWindow) -> tauri::Result<
         let native = unsafe { (window.ns_window()? as *const NSWindow).as_ref() }
             .ok_or_else(|| std::io::Error::other("窗口已关闭。"))?;
         trace_invocation(native, mtm, "before-order");
-        // A nonactivating NSPanel takes keyboard focus without activating the
-        // application. Never call Tauri set_focus / NSApplication activate here:
-        // either would reintroduce application-driven Space switching.
+        // Join the caller's Space before activation. The paste target has
+        // already been captured; never recapture it while restoring focus.
         native.orderFrontRegardless();
         trace_invocation(native, mtm, "after-order");
-        native.makeKeyWindow();
+        use objc2_foundation::NSObjectProtocol;
+        if !application.isActive() {
+            if application.respondsToSelector(objc2::sel!(activate)) {
+                application.activate();
+            } else {
+                // macOS 13 predates NSApplication.activate().
+                #[allow(deprecated)]
+                application.activateIgnoringOtherApps(true);
+            }
+        }
+        native.makeKeyAndOrderFront(None);
+        // Window focus alone does not restore WKWebView as first responder.
+        window
+            .get_webview(window.label())
+            .ok_or_else(|| std::io::Error::other("窗口内容已关闭。"))?
+            .set_focus()?;
         trace_invocation(native, mtm, "after-focus");
         Ok(())
     }

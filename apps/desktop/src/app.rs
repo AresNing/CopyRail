@@ -780,6 +780,7 @@ pub fn App() -> impl IntoView {
         );
     }
     let opening_epoch = RwSignal::new(1_u64);
+    let search_interaction = StoredValue::new(None::<u64>);
     let opening_prepared = StoredValue::new(0_u64);
     let opening_completed = RwSignal::new(0_u64);
     if native_rail {
@@ -1595,6 +1596,13 @@ pub fn App() -> impl IntoView {
                 if requested_opening != opening_epoch.get_untracked() {
                     continue;
                 }
+                // A click, IME session or typed query is newer than the saved
+                // opening position, even if the storage request is still pending.
+                if search_interaction.get_value() == Some(requested_opening) {
+                    opening_prepared.set_value(requested_opening);
+                    loaded_context.set(None);
+                    continue;
+                }
                 set_query.set(context.text);
                 set_active_pinboard.set(context.board);
                 set_active_kind.set(context.kind);
@@ -1937,9 +1945,12 @@ pub fn App() -> impl IntoView {
             }
             set_timeout(
                 move || {
-                    if opening_epoch.get_untracked() == completed
-                        && !content_editor_open.get_untracked()
-                    {
+                    if search::should_focus_results(
+                        completed,
+                        opening_epoch.get_untracked(),
+                        search_interaction.get_value(),
+                        content_editor_open.get_untracked() || settings_open.get_untracked(),
+                    ) {
                         focus_results.run(());
                     }
                 },
@@ -2756,6 +2767,7 @@ pub fn App() -> impl IntoView {
                 }
                 SearchKeyAction::Dismiss => dismiss_search.run(()),
                 SearchKeyAction::Type => {
+                    search_interaction.set_value(Some(opening_epoch.get_untracked()));
                     set_query.update(|text| text.push_str(&event.key()));
                     set_history_offset.set(0);
                     if let Some(input) = search_input.get() {
@@ -4549,7 +4561,9 @@ pub fn App() -> impl IntoView {
                         aria-label=move || t("搜索剪贴板历史")
                         type="search"
                         prop:value=move || query.get()
+                        on:focus=move |_| search_interaction.set_value(Some(opening_epoch.get_untracked()))
                         on:input=move |event| {
+                            search_interaction.set_value(Some(opening_epoch.get_untracked()));
                             set_jump_target.set(None);
                             set_query.set(event_target_value(&event));
                             set_history_offset.set(0);

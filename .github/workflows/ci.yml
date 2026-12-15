@@ -49,3 +49,10 @@ jobs:
         run: ./scripts/check.sh
       - name: Script tests
         run: node --test scripts/*.test.mjs
+      - name: Check rail keyboard routes in compiled WASM
+        run: node scripts/check-keyboard-ui.mjs
+      - name: Check AppKit and WebKit keyboard delivery with synthetic history
+        timeout-minutes: 12
+        run: node scripts/check-native-keyboard.mjs
+      - name: Verify native writes on a private pasteboard
+        run: cargo test --locked -p paste-platform --lib native_private_ -- --ignored --test-threads=1

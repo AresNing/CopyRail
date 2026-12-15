@@ -29,6 +29,9 @@ mod native_drop_feedback;
 #[allow(unsafe_code)]
 mod native_menu;
 // Release test binaries must exclude the webview probe too, not just the app.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+#[allow(unsafe_code)]
+mod native_keyboard_test;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod native_panel;
@@ -415,6 +418,14 @@ fn run_with_profile(native_test: Option<Arc<native_test::NativeTestProfile>>) {
             && let Err(error) = window::show_main_window(&window)
         {
             eprintln!("CopyRail could not show its initial panel: {error}");
+        }
+        #[cfg(all(debug_assertions, target_os = "macos"))]
+        if isolated
+            && matches!(event, tauri::RunEvent::Ready)
+            && std::env::var("COPYRAIL_KEYBOARD_TEST").as_deref() == Ok("1")
+            && let Some(window) = app.get_webview_window("main")
+        {
+            native_keyboard_test::start(window);
         }
         #[cfg(target_os = "macos")]
         if matches!(
