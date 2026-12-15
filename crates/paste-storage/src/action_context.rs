@@ -85,6 +85,8 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paste_domain::SearchPage;
+
     fn seeded() -> (SqliteStore, ClipId, PinboardId) {
         let store = SqliteStore::open_in_memory().expect("store");
         let device = store.get_or_create_device("Synthetic").expect("device");

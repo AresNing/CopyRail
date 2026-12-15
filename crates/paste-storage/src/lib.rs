@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod action_context;
+mod history;
 mod share_inbox;
 mod share_materialize;
 pub use action_context::{ClipActionBoard, ClipActionContext, ClipActionItem};
@@ -21,9 +22,8 @@ use std::{
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use paste_domain::{
     CaptureFlags, CapturePreferences, CapturedItem, CapturedRepresentation, ClipId, ClipItem,
-    ContentKind, DesktopPreferences, DeviceFacet, DeviceId, DeviceMetadata,
-    PersistedRepresentation, Pinboard, PinboardId, RepresentationKind, RetentionPolicy,
-    SearchFacets, SearchHit, SearchPage, SearchQuery, SourceApplication, SourceFacet,
+    ContentKind, DesktopPreferences, DeviceId, DeviceMetadata, PersistedRepresentation, Pinboard,
+    PinboardId, PinboardTab, RepresentationKind, RetentionPolicy, SourceApplication,
 };
 use paste_sync::{
     HybridClock, HybridTimestamp, PinboardMembershipSnapshot, PreparedSyncBatch,
@@ -31,10 +31,7 @@ use paste_sync::{
     SyncEntity, SyncEntityKind, SyncEnvelope, SyncPayload, SyncScope, VersionVector,
     coalesce_changes, decide_remote_change,
 };
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, backup::Backup, params,
-    params_from_iter, types::Value,
-};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, backup::Backup, params};
 use thiserror::Error;
 
 const MIGRATION_V1: &str = include_str!("../migrations/0001_initial.sql");
@@ -302,229 +299,6 @@ impl SqliteStore {
             ensure_exists(&connection, "clips", &id.to_string())?;
         }
         load_clipboard_payload_from_connection(&connection, &id.to_string())
-    }
-
-    pub fn list_history(&self, page: SearchPage) -> Result<Vec<ClipItem>, StorageError> {
-        let connection = self.lock()?;
-        let mut statement = connection.prepare(
-            "SELECT id FROM clips
-             WHERE deleted_at_ms IS NULL
-             ORDER BY last_copied_at_ms DESC, id DESC
-             LIMIT ?1 OFFSET ?2",
-        )?;
-        let ids = statement
-            .query_map(params![page.limit, page.offset], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        ids.iter().map(|id| load_clip(&connection, id)).collect()
-    }
-
-    pub fn history_position(&self, id: ClipId) -> Result<u32, StorageError> {
-        let connection = self.lock()?;
-        ensure_exists(&connection, "clips", &id.to_string())?;
-        let position: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM clips newer
-             WHERE newer.deleted_at_ms IS NULL AND (
-               newer.last_copied_at_ms > (SELECT last_copied_at_ms FROM clips WHERE id = ?1)
-               OR (newer.last_copied_at_ms = (SELECT last_copied_at_ms FROM clips WHERE id = ?1)
-                   AND newer.id > ?1)
-             )",
-            params![id.to_string()],
-            |row| row.get(0),
-        )?;
-        u32::try_from(position).map_err(|error| corrupt("history position", error))
-    }
-
-    pub fn list_search_facets(&self) -> Result<SearchFacets, StorageError> {
-        let connection = self.lock()?;
-        let mut source_statement = connection.prepare(
-            "SELECT source_bundle_id, MAX(source_display_name), COUNT(*)
-             FROM clips WHERE deleted_at_ms IS NULL
-             GROUP BY source_bundle_id
-             ORDER BY COUNT(*) DESC, MAX(source_display_name)",
-        )?;
-        let sources = source_statement
-            .query_map([], |row| {
-                Ok(SourceFacet {
-                    bundle_identifier: row.get(0)?,
-                    display_name: row.get(1)?,
-                    item_count: row.get(2)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(source_statement);
-
-        let mut device_statement = connection.prepare(
-            "SELECT device_id, MAX(device_display_name), COUNT(*)
-             FROM clips WHERE deleted_at_ms IS NULL
-             GROUP BY device_id
-             ORDER BY COUNT(*) DESC, MAX(device_display_name)",
-        )?;
-        let raw_devices = device_statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u32>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let devices = raw_devices
-            .into_iter()
-            .map(|(id, display_name, item_count)| {
-                Ok(DeviceFacet {
-                    id: DeviceId::from_str(&id)
-                        .map_err(|error| corrupt("facet device id", error))?,
-                    display_name,
-                    item_count,
-                })
-            })
-            .collect::<Result<Vec<_>, StorageError>>()?;
-        Ok(SearchFacets { sources, devices })
-    }
-
-    pub fn search(
-        &self,
-        query: &SearchQuery,
-        page: SearchPage,
-    ) -> Result<Vec<SearchHit>, StorageError> {
-        self.search_internal(query, page, true)
-    }
-
-    /// Same complete match set, filters, recency and pagination as `search`,
-    /// without calculating relevance metadata the timeline/MCP do not consume.
-    pub fn search_items(
-        &self,
-        query: &SearchQuery,
-        page: SearchPage,
-    ) -> Result<Vec<ClipItem>, StorageError> {
-        Ok(self
-            .search_internal(query, page, false)?
-            .into_iter()
-            .map(|hit| hit.item)
-            .collect())
-    }
-
-    fn search_internal(
-        &self,
-        query: &SearchQuery,
-        page: SearchPage,
-        include_rank: bool,
-    ) -> Result<Vec<SearchHit>, StorageError> {
-        let connection = self.lock()?;
-        let has_text = !query.text.trim().is_empty();
-        let ordered_board = !has_text && query.filters.pinboard_ids.len() == 1;
-        let mut sql = if has_text && !include_rank {
-            // Visit newer document IDs first to reduce top-N sort churn in the
-            // common append-heavy workload. LIMIT -1 deliberately retains ALL
-            // matches: recopy/import timestamps may disagree with document IDs.
-            // Only the final, authoritative timestamp/UUID order is paginated.
-            "SELECT c.id, 0.0 AS rank FROM (
-                SELECT rowid AS doc_id FROM clip_search WHERE clip_search MATCH ?
-                ORDER BY rowid DESC LIMIT -1
-             ) matches CROSS JOIN clip_search_documents c ON c.doc_id = matches.doc_id"
-                .to_owned()
-        } else if has_text {
-            "SELECT c.id, bm25(clip_search) AS rank
-             FROM clip_search JOIN clip_search_documents c ON c.doc_id = clip_search.rowid"
-                .to_owned()
-        } else if ordered_board {
-            // Start from this board's membership index instead of probing its
-            // membership/position for every live item in the entire history.
-            "SELECT c.id, 0.0 AS rank
-             FROM pinboard_items pi JOIN clips c ON c.id = pi.clip_id"
-                .to_owned()
-        } else {
-            "SELECT c.id, 0.0 AS rank FROM clips c".to_owned()
-        };
-        sql.push_str(if has_text {
-            " WHERE 1 = 1"
-        } else {
-            " WHERE c.deleted_at_ms IS NULL"
-        });
-        let mut values = Vec::<Value>::new();
-
-        if has_text {
-            if include_rank {
-                sql.push_str(" AND clip_search MATCH ?");
-            }
-            values.push(Value::Text(fts_expression(&query.text)));
-        }
-        append_in_filter(
-            &mut sql,
-            &mut values,
-            "c.content_kind",
-            query
-                .filters
-                .content_kinds
-                .iter()
-                .map(|kind| kind.as_str().to_owned()),
-        );
-        append_in_filter(
-            &mut sql,
-            &mut values,
-            "c.source_bundle_id",
-            query.filters.source_bundle_ids.iter().cloned(),
-        );
-        append_in_filter(
-            &mut sql,
-            &mut values,
-            "c.device_id",
-            query.filters.device_ids.iter().map(ToString::to_string),
-        );
-        if ordered_board {
-            sql.push_str(" AND pi.pinboard_id = ?");
-            values.push(Value::Text(query.filters.pinboard_ids[0].to_string()));
-        } else if !query.filters.pinboard_ids.is_empty() {
-            let placeholders = repeat_placeholders(query.filters.pinboard_ids.len());
-            sql.push_str(&format!(
-                " AND EXISTS (SELECT 1 FROM pinboard_items pi \
-                 WHERE pi.clip_id = c.id AND pi.pinboard_id IN ({placeholders}))"
-            ));
-            values.extend(
-                query
-                    .filters
-                    .pinboard_ids
-                    .iter()
-                    .map(|id| Value::Text(id.to_string())),
-            );
-        }
-        if let Some(after) = query.filters.copied_after {
-            sql.push_str(" AND c.last_copied_at_ms >= ?");
-            values.push(Value::Integer(after.timestamp_millis()));
-        }
-        if let Some(before) = query.filters.copied_before {
-            sql.push_str(" AND c.last_copied_at_ms <= ?");
-            values.push(Value::Integer(before.timestamp_millis()));
-        }
-        if ordered_board {
-            sql.push_str(" ORDER BY pi.position ASC, c.last_copied_at_ms DESC, c.id DESC");
-        } else {
-            // Paste 6.3.11 changed text search to newest-first. BM25 remains
-            // metadata, not an ordering criterion. Search the full match set
-            // before applying pagination, including old and pinned results.
-            sql.push_str(" ORDER BY c.last_copied_at_ms DESC, c.id DESC");
-        }
-        sql.push_str(" LIMIT ? OFFSET ?");
-        values.push(Value::Integer(i64::from(page.limit)));
-        values.push(Value::Integer(i64::from(page.offset)));
-
-        let mut statement = connection.prepare_cached(&sql)?;
-        let rows = statement
-            .query_map(params_from_iter(values), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        rows.into_iter()
-            .map(|(id, rank)| {
-                Ok(SearchHit {
-                    item: load_clip(&connection, &id)?,
-                    rank,
-                })
-            })
-            .collect()
     }
 
     pub fn rename_clip(&self, id: ClipId, title: &str) -> Result<(), StorageError> {
@@ -956,6 +730,27 @@ impl SqliteStore {
         })
     }
 
+    /// Keep periodic rail refreshes independent of the number of pinned clips.
+    pub fn list_pinboard_tabs(&self) -> Result<Vec<PinboardTab>, StorageError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare_cached(
+            "SELECT id, name, color FROM pinboards ORDER BY sort_order, created_at_ms, id",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .map(|row| {
+                let (id, name, color) = row?;
+                Ok(PinboardTab {
+                    id: PinboardId::from_str(&id).map_err(|error| corrupt("pinboard id", error))?,
+                    name,
+                    color,
+                })
+            })
+            .collect()
+    }
+
     pub fn list_pinboards(&self) -> Result<Vec<Pinboard>, StorageError> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
@@ -965,7 +760,7 @@ impl SqliteStore {
              LEFT JOIN pinboard_items pi ON pi.pinboard_id = p.id
              LEFT JOIN clips c ON c.id = pi.clip_id AND c.deleted_at_ms IS NULL
              GROUP BY p.id
-             ORDER BY p.sort_order, p.created_at_ms",
+             ORDER BY p.sort_order, p.created_at_ms, p.id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(RawPinboard {
@@ -1750,7 +1545,12 @@ impl SqliteStore {
         let json =
             serde_json::to_string(position).map_err(|error| corrupt("rail position", error))?;
         let connection = self.lock()?;
-        connection.execute("INSERT INTO settings (key, value, updated_at_ms) VALUES ('rail_position', ?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms", params![json, Utc::now().timestamp_millis()])?;
+        connection.execute(
+            "INSERT INTO settings (key, value, updated_at_ms) VALUES ('rail_position', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms
+             WHERE settings.value IS NOT excluded.value",
+            params![json, Utc::now().timestamp_millis()],
+        )?;
         Ok(())
     }
 
@@ -1781,9 +1581,10 @@ impl SqliteStore {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT media_type, bytes, pixel_width, pixel_height
-                 FROM preview_cache
-                 WHERE clip_id = ?1 AND source_content_hash = ?2",
+                "SELECT p.media_type, p.bytes, p.pixel_width, p.pixel_height
+                 FROM preview_cache p JOIN clips c ON c.id = p.clip_id
+                 WHERE p.clip_id = ?1 AND p.source_content_hash = ?2
+                   AND c.content_hash = ?2 AND c.deleted_at_ms IS NULL",
                 params![clip_id.to_string(), source_content_hash.as_slice()],
                 |row| {
                     Ok((
@@ -1815,12 +1616,14 @@ impl SqliteStore {
         preview: &CachedPreview,
     ) -> Result<(), StorageError> {
         let connection = self.lock()?;
-        ensure_exists(&connection, "clips", &clip_id.to_string())?;
-        connection.execute(
+        // A renderer may finish after an edit or deletion, even on another
+        // connection. Check the revision inside the write statement.
+        let changed = connection.execute(
             "INSERT INTO preview_cache (
                  clip_id, source_content_hash, media_type, bytes,
                  pixel_width, pixel_height, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ) SELECT id, content_hash, ?3, ?4, ?5, ?6, ?7 FROM clips
+               WHERE id = ?1 AND content_hash = ?2 AND deleted_at_ms IS NULL
              ON CONFLICT(clip_id) DO UPDATE SET
                  source_content_hash = excluded.source_content_hash,
                  media_type = excluded.media_type,
@@ -1838,6 +1641,10 @@ impl SqliteStore {
                 Utc::now().timestamp_millis(),
             ],
         )?;
+        if changed == 0 {
+            ensure_exists(&connection, "clips", &clip_id.to_string())?;
+            return Err(StorageError::StalePreview);
+        }
         Ok(())
     }
 
@@ -4276,31 +4083,6 @@ fn truncate_chars(value: &str, limit: usize) -> String {
     result
 }
 
-fn fts_expression(text: &str) -> String {
-    text.split_whitespace()
-        .filter(|token| !token.is_empty())
-        .map(|token| format!("\"{}\"*", token.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" AND ")
-}
-
-fn append_in_filter(
-    sql: &mut String,
-    values: &mut Vec<Value>,
-    column: &str,
-    source: impl Iterator<Item = String>,
-) {
-    let items = source.collect::<Vec<_>>();
-    if items.is_empty() {
-        return;
-    }
-    sql.push_str(&format!(
-        " AND {column} IN ({})",
-        repeat_placeholders(items.len())
-    ));
-    values.extend(items.into_iter().map(Value::Text));
-}
-
 fn repeat_placeholders(count: usize) -> String {
     std::iter::repeat_n("?", count)
         .collect::<Vec<_>>()
@@ -4583,6 +4365,8 @@ pub enum StorageError {
     InvalidRichTextEdit,
     #[error("内容已被其他操作或同步更新；请保留当前草稿，重新打开最新内容后再编辑。")]
     StaleContentEdit,
+    #[error("preview source changed during rendering")]
+    StalePreview,
     #[error("edited link is not a valid URL")]
     InvalidEditedUrl,
     #[error("edited color must be a #RRGGBB value")]

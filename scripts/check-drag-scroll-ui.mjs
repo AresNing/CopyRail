@@ -66,7 +66,36 @@ await withCompiledUiTest(async ({page, evaluate, waitFor, fixture, screenshot, b
   assert.ok(updates.every((u,i)=>!i || u.revision>updates[i-1].revision));
   await screenshot('drag-scrolled-target-2x.png');
   // Settled in the middle of the nav: no scroll, no transform feedback loop.
-  const center=await evaluate(`(() => {const r=document.querySelector('.pinboards').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})()`);
+  const center=await evaluate(`(() => {
+    const nav = document.querySelector('.pinboards');
+    const r = nav.getBoundingClientRect();
+    const mid = r.left + r.width / 2;
+    return Array.from(nav.querySelectorAll('[data-drop-board]'), el => el.getBoundingClientRect())
+      .filter(tab => tab.left >= r.left && tab.right <= r.right)
+      .map(tab => ({x: tab.left + tab.width / 2, y: tab.top + tab.height / 2}))
+      .sort((a, b) => Math.abs(a.x - mid) - Math.abs(b.x - mid))[0];
+  })()`);
+  assert.ok(center, 'a complete tab must be visible after scrolling');
+  // Count real geometry reads in one synchronous event, independent of
+  // render timing. Include legacy feedback to exercise both hit tests.
+  const reads = await evaluate(`(() => {
+    const measure = Element.prototype.getBoundingClientRect;
+    let count = 0;
+    Element.prototype.getBoundingClientRect = function () {
+      if (this.hasAttribute('data-drop-board')) count++;
+      return measure.call(this);
+    };
+    try {
+      window.dragEventFixture.emit('pasters-internal-drag',
+        ${JSON.stringify(event(first,'over',{...center,tabFeedback:{target:null}}))});
+      return count;
+    } finally {
+      Element.prototype.getBoundingClientRect = measure;
+    }
+  })()`);
+  const visibleCount = updates.at(-1).layout.tabs.length;
+  assert.ok(reads >= visibleCount && reads <= visibleCount + 16,
+    `expected a single visible run plus bounded probes, got ${reads} reads for ${visibleCount} tabs`);
   await emit('pasters-internal-drag',event(first,'over',center));
   await evaluate(`new Promise(r=>setTimeout(r,200))`);
   const settled=await evaluate(`window.updates.length`);
@@ -92,8 +121,9 @@ await withCompiledUiTest(async ({page, evaluate, waitFor, fixture, screenshot, b
   await waitFor(`window.placements.length === 1 && document.body.textContent.includes('已移动')`);
   assert.equal(await evaluate(`window.placements[0].pinboard_id`),visible);
   assert.deepEqual(await fingerprint(),before,'assets remain unchanged during verification');
-  const report={result:'passed',browser,nativeEndToEnd:false,assetSha256:before,checks:[
+  const report={result:'passed',browser,nativeEndToEnd:false,assetSha256:before,tabGeometryReads:reads,visibleCount,checks:[
     'visible labels beyond the first 64 DOM nodes are included',
+    'one visible range of geometry reads covers layout publication and both hit tests',
     'edge scroll publishes fresh view-point geometry with increasing revisions',
     'one in-flight update with intermediate layouts coalesced; stable hover is deduplicated',
     'completed sessions cannot publish late hover geometry',

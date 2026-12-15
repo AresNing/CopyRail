@@ -66,22 +66,23 @@ impl ClipboardPrivacyPolicy {
             .remove(&bundle_id.to_ascii_lowercase());
     }
 
+    pub(crate) fn excludes_source(&self, source: &SourceApplication) -> bool {
+        !self.excluded_bundle_ids.is_empty()
+            && self
+                .excluded_bundle_ids
+                .contains(&source.bundle_identifier.to_ascii_lowercase())
+    }
+
     #[must_use]
     pub fn evaluate(&self, descriptor: &PasteboardDescriptor) -> Option<IgnoreReason> {
-        if self
-            .excluded_bundle_ids
-            .contains(&descriptor.source.bundle_identifier.to_ascii_lowercase())
-        {
+        if self.excludes_source(&descriptor.source) {
             return Some(IgnoreReason::ExcludedApplication);
         }
+        self.evaluate_types(&descriptor.item_types)
+    }
 
-        let has_type = |needle: &str| {
-            descriptor
-                .item_types
-                .iter()
-                .flatten()
-                .any(|value| value == needle)
-        };
+    pub(crate) fn evaluate_types(&self, item_types: &[Vec<String>]) -> Option<IgnoreReason> {
+        let has_type = |needle: &str| item_types.iter().flatten().any(|value| value == needle);
         if self.ignore_confidential && has_type(CONCEALED_TYPE) {
             Some(IgnoreReason::Confidential)
         } else if self.ignore_transient && has_type(TRANSIENT_TYPE) {
@@ -285,7 +286,7 @@ fn mime_type(kind: &RepresentationKind, native_type: &str) -> Option<String> {
     }
 }
 
-fn is_policy_marker(uti: &str) -> bool {
+pub(crate) fn is_policy_marker(uti: &str) -> bool {
     matches!(uti, CONCEALED_TYPE | TRANSIENT_TYPE | AUTO_GENERATED_TYPE)
 }
 
@@ -313,6 +314,8 @@ pub enum ClipboardError {
     NoTextualRepresentation,
     #[error("failed to write pasteboard representation {uti}")]
     WriteFailed { uti: String },
+    #[error("could not confirm pasteboard ownership after writing")]
+    WriteUnconfirmed,
     #[error("paste target state lock was poisoned")]
     PasteTargetPoisoned,
     #[error("automatic paste must advance on the AppKit main thread")]

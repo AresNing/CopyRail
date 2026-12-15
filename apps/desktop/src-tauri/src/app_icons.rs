@@ -1,23 +1,30 @@
 //! Read an installed application's icon only, never launch or enumerate apps.
+use std::{
+    sync::{LazyLock, RwLock},
+    time::Instant,
+};
+
 #[allow(dead_code)]
 #[path = "../../src/source_icon.rs"]
 pub(crate) mod policy;
 
-#[cfg(target_os = "macos")]
-thread_local! {
-    static CACHE: std::cell::RefCell<policy::IconCache<Vec<u8>>> = Default::default();
-    static START: std::time::Instant = std::time::Instant::now();
+// Only encoded PNG bytes cross threads. AppKit lookups and drawing stay on
+// the main thread, outside the lock.
+static CACHE: LazyLock<RwLock<policy::IconCache<Vec<u8>>>> = LazyLock::new(Default::default);
+
+fn now_ms() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-#[cfg(target_os = "macos")]
-fn now_ms() -> u64 {
-    START.with(|start| u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX))
+/// A cached miss also skips the AppKit round trip until its shorter TTL expires.
+pub fn cached_result(bundle_id: &str) -> Option<Option<Vec<u8>>> {
+    CACHE.read().ok()?.get(bundle_id, now_ms()).cloned()
 }
 
 /// Read-only warm-cache path for latency-sensitive drag startup.
-#[cfg(target_os = "macos")]
 pub fn cached(bundle_id: &str) -> Option<Vec<u8>> {
-    CACHE.with(|cache| cache.borrow().get(bundle_id, now_ms()).cloned().flatten())
+    cached_result(bundle_id).flatten()
 }
 
 #[cfg(target_os = "macos")]
@@ -29,8 +36,8 @@ pub fn load(bundle_id: &str) -> Result<Option<Vec<u8>>, String> {
     if !policy::valid_bundle_id(bundle_id) {
         return Ok(None);
     }
-    let now = now_ms();
-    if let Some(value) = CACHE.with(|cache| cache.borrow().get(bundle_id, now).cloned()) {
+    // An earlier queued job may have populated this entry in the meantime.
+    if let Some(value) = cached_result(bundle_id) {
         return Ok(value);
     }
     let workspace = NSWorkspace::sharedWorkspace();
@@ -43,11 +50,9 @@ pub fn load(bundle_id: &str) -> Result<Option<Vec<u8>>, String> {
     } else {
         None
     };
-    CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .insert(bundle_id.to_owned(), bytes.clone(), now)
-    });
+    if let Ok(mut cache) = CACHE.write() {
+        cache.insert(bundle_id.to_owned(), bytes.clone(), now_ms());
+    }
     Ok(bytes)
 }
 
@@ -95,7 +100,25 @@ pub fn load(_bundle_id: &str) -> Result<Option<Vec<u8>>, String> {
     Ok(None)
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn cached(_bundle_id: &str) -> Option<Vec<u8>> {
-    None
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_reads_distinguish_warm_icons_negative_results_and_unknown_keys() {
+        {
+            let mut cache = CACHE.write().expect("cache write");
+            cache.insert("test.icon".into(), Some(vec![1, 2, 3]), now_ms());
+            cache.insert("test.absent".into(), None, now_ms());
+        }
+        std::thread::spawn(|| {
+            assert_eq!(cached_result("test.icon"), Some(Some(vec![1, 2, 3])));
+            assert_eq!(cached_result("test.absent"), Some(None));
+            assert_eq!(cached_result("test.unknown"), None);
+            assert_eq!(cached("test.icon"), Some(vec![1, 2, 3]));
+            assert_eq!(cached("test.absent"), None);
+        })
+        .join()
+        .expect("read-only worker");
+    }
 }

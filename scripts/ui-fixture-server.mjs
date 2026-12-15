@@ -129,6 +129,9 @@ function fixtureBootstrap(iconAssets, pdfAssets) {
     return () => listeners.get(name).delete(handler);
   } }, core: { invoke: async (command, args) => {
     switch (command) {
+      case 'hide_window':
+        window.workspaceFixture.calls.push({command});
+        return null;
       case 'update_workspace': {
         window.workspaceFixture.calls.push({command,args:structuredClone(args)});
         if(window.workspaceFixture.delayMs)await new Promise(r=>setTimeout(r,window.workspaceFixture.delayMs));
@@ -249,11 +252,15 @@ function fixtureBootstrap(iconAssets, pdfAssets) {
         control.registered = !control.failRegistration;
         return { isolated: false, registered: control.registered, error: control.registered ? null : 'Synthetic shortcut registration failure' };
       }
+      // Fixtures support direct mutations of the clip array. Force full
+      // reconciliation unless a test explicitly supplies a revision pair.
+      case 'history_revision': return null;
       case 'list_history': return pinboardMode || visualMode ? structuredClone(clips.slice(args.request.offset ?? 0,(args.request.offset ?? 0)+(args.request.limit ?? 200))) : [];
       case 'search_history': {
         const ids = members.get(args.request.pinboard_id) ?? clips.map(clip => clip.id);
         return pinboardMode || visualMode ? ids.map(id => clips.find(clip => clip.id === id)).filter(clip => clip && (clip.title + clip.searchable_text).includes(args.request.text)) : [];
       }
+      case 'list_pinboard_tabs': return pinboardMode || visualMode ? boards.map(({id, name, color}) => ({id, name, color})) : [];
       case 'list_pinboards': return pinboardMode || visualMode ? boards.map(board => ({ ...board, item_count: members.get(board.id).length })) : [];
       case 'get_clip_thumbnail':
       case 'get_clip_preview': {

@@ -9,10 +9,11 @@ use paste_platform::{
 use paste_storage::SqliteStore;
 
 // Model the current generation, not a queue of already captured snapshots:
-// a copy can arrive after the last paused poll and before resume is processed.
+// a copy can arrive at any point before resume is processed.
 #[derive(Default)]
 struct State {
     generation: i64,
+    polls: usize,
     payload_reads: usize,
     boundary_reads: usize,
     fail_boundary: bool,
@@ -41,6 +42,7 @@ impl ClipboardSource for Source {
         device: &DeviceMetadata,
     ) -> Result<ClipboardPoll, ClipboardError> {
         let mut state = self.state.lock().expect("synthetic state");
+        state.polls += 1;
         if state.generation == self.consumed {
             return Ok(ClipboardPoll::Unchanged);
         }
@@ -92,7 +94,7 @@ fn assert_no_history(coordinator: &CaptureCoordinator<Source>) {
 }
 
 #[test]
-fn manual_resume_skips_copy_after_last_paused_poll_but_keeps_future_copy() {
+fn manual_resume_skips_paused_copy_but_keeps_future_copy() {
     let (mut coordinator, state) = coordinator();
     let now = Utc::now();
     coordinator.pause_indefinitely();
@@ -120,11 +122,48 @@ fn manual_resume_skips_copy_after_last_paused_poll_but_keeps_future_copy() {
 }
 
 #[test]
+fn paused_ticks_never_poll_or_read_the_source_even_when_resume_is_queued() {
+    for timed in [false, true] {
+        let (mut coordinator, state) = coordinator();
+        let now = Utc::now();
+        if timed {
+            coordinator.pause_for(now, Duration::seconds(10));
+        } else {
+            coordinator.pause_indefinitely();
+        }
+        for generation in 1..=3 {
+            state.lock().expect("paused copy").generation = generation;
+            assert_eq!(
+                coordinator.tick(now).expect("paused tick"),
+                CaptureEvent::Unchanged
+            );
+        }
+        assert_eq!(state.lock().expect("no early boundary").boundary_reads, 0);
+        coordinator
+            .tick_with_checkpoint(now, |coordinator| {
+                coordinator.resume().expect("resume from checkpoint");
+                None
+            })
+            .expect("resume tick");
+        assert_eq!(coordinator.pause_state(), PauseState::Running);
+        assert_eq!(state.lock().expect("no paused polling").polls, 0);
+        assert_eq!(
+            coordinator.tick(now).expect("idle"),
+            CaptureEvent::Unchanged
+        );
+        let state = state.lock().expect("read counters");
+        assert_eq!(state.boundary_reads, 1);
+        assert_eq!(state.payload_reads, 0);
+        assert_no_history(&coordinator);
+    }
+}
+
+#[test]
 fn timed_resume_skips_unobserved_paused_copy_at_the_deadline() {
     let (mut coordinator, state) = coordinator();
     let now = Utc::now();
     coordinator.pause_for(now, Duration::seconds(10));
-    coordinator.tick(now).expect("last paused poll");
+    coordinator.tick(now).expect("paused tick");
     state.lock().expect("copy just before expiry").generation = 1;
     assert_eq!(
         coordinator

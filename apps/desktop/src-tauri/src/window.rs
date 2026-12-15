@@ -826,14 +826,10 @@ fn on_active_space(window: &WebviewWindow) -> tauri::Result<bool> {
     }
 }
 
-fn should_toggle_hide(
-    visible: bool,
-    focused: bool,
-    active_space: bool,
-    application_active: bool,
-    nonactivating_panel: bool,
-) -> bool {
-    visible && focused && active_space && (application_active || nonactivating_panel)
+// A floating nonactivating panel stays visible after another app takes focus.
+// The shortcut must still dismiss it, without hiding a rail on a different Space.
+fn should_toggle_hide(visible: bool, active_space: bool) -> bool {
+    visible && active_space
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -843,19 +839,6 @@ fn should_dismiss_for_space_change(
     native_interaction: bool,
 ) -> bool {
     visible && !live_resize && !native_interaction
-}
-
-fn application_is_active() -> tauri::Result<bool> {
-    #[cfg(target_os = "macos")]
-    {
-        let mtm = objc2::MainThreadMarker::new()
-            .ok_or_else(|| std::io::Error::other("桌面状态必须在主线程读取。"))?;
-        Ok(objc2_app_kit::NSApplication::sharedApplication(mtm).isActive())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(true)
-    }
 }
 
 /// Debug builds retain a small local trace of our own window flags only. No
@@ -967,13 +950,16 @@ pub(crate) fn present_on_current_space(window: &WebviewWindow) -> tauri::Result<
 }
 
 pub fn hide_main_window(window: &WebviewWindow) -> tauri::Result<()> {
-    crate::workspace::dismiss(window.app_handle(), false)?;
-    window
+    // Failed auxiliary notifications must not leave the always-on-top rail stuck.
+    let workspace = crate::workspace::dismiss(window.app_handle(), false);
+    let invalidated = window
         .state::<crate::DesktopState>()
         .paste_target
         .invalidate()
-        .map_err(std::io::Error::other)?;
+        .map_err(std::io::Error::other);
     window.hide()?;
+    invalidated?;
+    workspace?;
     #[cfg(target_os = "macos")]
     if let Some(mtm) = objc2::MainThreadMarker::new()
         && let Some(native) =
@@ -1019,16 +1005,7 @@ pub fn toggle_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };
-    if should_toggle_hide(
-        window.is_visible()?,
-        window.is_focused()?
-            || app
-                .get_webview_window("workspace")
-                .is_some_and(|w| w.is_focused().unwrap_or(false)),
-        on_active_space(&window)?,
-        application_is_active()?,
-        cfg!(target_os = "macos"),
-    ) {
+    if should_toggle_hide(window.is_visible()?, on_active_space(&window)?) {
         hide_main_window(&window)
     } else {
         show_main_window(&window)
@@ -1040,26 +1017,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nonactivating_panel_toggles_while_its_application_stays_inactive() {
-        assert!(should_toggle_hide(true, true, true, false, true));
-        assert!(!should_toggle_hide(true, false, true, false, true));
-        assert!(!should_toggle_hide(false, true, true, false, true));
-        assert!(!should_toggle_hide(true, true, false, false, true));
-        assert!(!should_toggle_hide(true, true, true, false, false));
-    }
-
-    #[test]
-    fn shortcut_only_hides_a_focused_window_on_the_current_space() {
-        for visible in [false, true] {
-            for focused in [false, true] {
-                assert!(!should_toggle_hide(visible, focused, false, true, false));
-                assert!(!should_toggle_hide(visible, focused, true, false, false));
-                assert_eq!(
-                    should_toggle_hide(visible, focused, true, true, false),
-                    visible && focused
-                );
-            }
-        }
+    fn shortcut_dismisses_a_visible_rail_even_after_focus_moves_elsewhere() {
+        assert!(should_toggle_hide(true, true));
+        assert!(!should_toggle_hide(false, true));
+        assert!(!should_toggle_hide(true, false));
+        assert!(!should_toggle_hide(false, false));
     }
 
     #[cfg(target_os = "macos")]

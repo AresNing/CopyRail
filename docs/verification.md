@@ -2,6 +2,61 @@
 
 Current release: **1.0.0 (2026-09-10)**. Earlier dated entries are historical snapshots. This record separates automated checks from native acceptance and distribution readiness.
 
+## 1.1.0 working tree (2026-12-14)
+
+The local Apple Silicon Mac was updated from 1.0.0 to 1.1.0. The public release remains 1.0.0. The bundle ID and SQLite schema remain unchanged.
+
+### SQLite comparison
+
+Run `python3 crates/paste-storage/examples/history_sql_probe.py` for an isolated comparison on SQLite 3.51.0. These are medians in milliseconds across 21 interleaved warm samples per case with 100,000 synthetic clips. A full page holds 200 items. The tab test reads 80 labels from boards with a total of 100,000 memberships. Timings include fetching the selected SQLite rows in Python and exclude Rust clip hydration, IPC and rendering.
+
+| Case | Previous | Updated |
+| --- | ---: | ---: |
+| First page | 0.065 | 0.029 |
+| Offset 90,000 | 19.375 | 0.664 |
+| Frequent term | 12.691 | 1.677 |
+| Two terms | 14.891 | 2.859 |
+| Chinese text | 12.156 | 1.610 |
+| Source and term | 12.335 | 1.597 |
+| Medium frequency | 0.229 | 0.355 |
+| Unique term | 0.021 | 0.124 |
+| No matches | 0.019 | 0.111 |
+| Frequent term after newest-first import | 27.180 | 2.525 |
+| Pinboard labels | 46.059 | 0.027 |
+
+The recent-window probe adds about 0.1 ms when it must fall back to the full index. The full search and bounded search returned identical pages for the tested cases, including recopy, timestamp ties, sparse document IDs and reverse imports. Tab labels matched the full aggregate after rename, reorder and deletion. Two independent WAL connections verified that local and external writes change the reader’s counters and 100 identical bookmark saves do not invalidate them. A separate two-connection SQL check rejected stale preview writes after edit and deletion.
+
+### Initial 1.1.0 installation
+
+- 46 Node tests passed. The release script tests use stand-ins for the toolchain to verify one frontend build, both preview checks, the Tauri configuration override and early termination on a failed check. Trunk exit 23 and SIGTERM produced statuses 23 and 143 respectively.
+- The updater runs Trunk directly before Rust verification and disables the duplicate Tauri hook for that bundle only. The optimized frontend build passed with Trunk 0.21.14 and wasm-bindgen 0.2.127.
+- The full local run passed 393 Rust tests, including all five single-instance tests previously blocked by socket restrictions. Four tests were ignored and none were filtered out. Formatting, host and WASM Clippy, source icon rendering and PDF preview rendering passed.
+- An independent SQLite check of the source icon lookup covered 1,200 valid batches and 2,400 missing or deleted ID batches. The 16-ID lookup uses one statement and does not fetch full clips or representation metadata.
+- Formatting, locked offline metadata for eight workspace packages, script syntax and whitespace checks passed. An offline check of the synthetic IPC fixture covered tab labels, scoped and global search, and a deleted position target.
+- All 30 compiled UI suites passed in Chrome using synthetic IPC. The installer signed and verified the arm64 release bundle. The installed executable reported 1.1.0 with debug mode and cloud transport disabled. Its SHA-256 matched the installer output (`34a2505d3d1836701a4179b6f1564fb41b22e5cb5e16f6d455fa17155a02e7d9`).
+- The installed application started, and its shortcut settings showed ⇧⌘V registered. Temporary source, test and installation staging directories were removed. Native cross-app paste, drag gestures, Spaces and VoiceOver remain unverified for this build.
+
+### Follow-up checks after installation
+
+The subsequent source changes add ordered write markers, a standalone AppKit dependency declaration and a debug launch that uses embedded frontend assets. The earlier installation results only apply to the installed executable above.
+
+- All 49 Node tests passed. The local updater now runs the four private pasteboard tests and the native icon, PDF, drag preview and drop feedback renderers before packaging. A simulated private pasteboard failure stopped packaging.
+- The standalone platform crate passed 41 regular tests. Detached AppKit items covered an external replacement before the first counter read, a change during validation, stale or missing markers, reordered and duplicated entries, and an incomplete batch.
+- The full workspace run passed 390 Rust tests. Five single-instance tests failed in the restricted environment, with socket permission errors and a missing child-process marker. Five were ignored by the regular run. Host and WASM Clippy passed.
+- Running the four opt-in tests separately failed at private pasteboard creation. AppKit returned a null board before any test could write to it. Run `cargo test --locked -p paste-platform --lib native_private_ -- --ignored --test-threads=1` in a logged-in macOS desktop session to repeat just this check.
+- With CloudKit disabled, 139 desktop library tests passed, five socket tests were filtered out and one helper was ignored. AppKit rendered the PDF cases, 26 synthetic drag previews and six drop feedback cases. The system icon check could not resolve an installed app via NSWorkspace. The BLAKE3 hashes of the icon loader and policy still match the prior successful host run.
+- The debug build contained the freshly compiled WASM asset. The isolated debug launch reported its default layout and then timed out with macOS service errors before UI interaction. Live paste and drag gestures remain unverified.
+
+The Tauri CLI could not start its FSEvents watcher in the restricted environment. A separate local candidate used an optimized Trunk frontend and a Cargo release build with the Tauri custom protocol, CloudKit disabled and a macOS 13 deployment target. The bundle used the installed 1.1.0 Info.plist and matching repository icon. It passed strict ad hoc signature, arm64 and build metadata checks.
+
+### Updated 1.1.0 installation (2026-12-14, 14:41 CST)
+
+All four files in `/Applications/CopyRail.app` matched the follow-up candidate byte for byte, including the executable with SHA-256 `0316b945879b8baff9ed273bf6b36242556ba18c5775b36edf487596382f51f2`. The installed bundle passed strict signature verification and reported arm64, version 1.1.0, debug mode off and CloudKit transport off. Launching the installed app and opening shortcut settings confirmed that ⇧⌘V was registered. The duplicate candidate was removed and the installed files were rechecked.
+
+The available updater log covers the initial installation only. The second run's complete test results could not be independently confirmed. Live cross-application paste and drag gestures remain unverified.
+
+On a configured Apple Silicon Mac, run `node scripts/update-local.mjs --setup` for a local build. To update the installed copy, quit CopyRail and add `--install`. The command runs the workspace checks and synthetic compiled UI suite before copying the app. Verify shortcut registration and native cross-app paste, dragging, Spaces and accessibility separately after installation.
+
 ## Release notes language order (2026-09-10)
 
 Updated both existing GitHub Releases to show English before Simplified Chinese. Version `v1.0.0` keeps its existing English and Chinese content, reordered under language headings. Version `v0.1.0-mvp.1` adds an English translation before the unchanged Chinese source notes. Both bodies were read back from GitHub and matched the prepared text exactly; existing links and Chinese content were preserved. Release names, tags, target references, draft/pre-release state, publication timestamps and asset IDs/names/digests were verified unchanged. Evidence is retained in ignored `target/release-notes-language-order/`.

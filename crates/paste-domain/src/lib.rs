@@ -13,7 +13,7 @@ pub use clip::{
     valid_native_type,
 };
 pub use color::parse_color_code;
-pub use pinboard::{Pinboard, PinboardId};
+pub use pinboard::{Pinboard, PinboardId, PinboardTab};
 pub use query::{
     CapturePreferences, DesktopOption, DesktopOptionUpdate, DesktopPreferences, DeviceFacet,
     OpeningPosition, RailPosition, RetentionPolicy, SearchContext, SearchFacets, SearchFilters,

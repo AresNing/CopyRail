@@ -1103,6 +1103,13 @@ fn edits_and_reorders_pinboards_atomically() {
 
     let invalid = store.reorder_pinboards(&[first.id]);
     assert!(matches!(invalid, Err(StorageError::InvalidPinboardOrder)));
+    let tabs = store.list_pinboard_tabs().expect("ordered labels");
+    assert_eq!(
+        tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+        vec![third.id, second.id, first.id]
+    );
+    assert_eq!(tabs[1].name, updated.name);
+    assert_eq!(tabs[1].color, updated.color);
     assert_eq!(
         store
             .list_pinboards()
@@ -1165,6 +1172,7 @@ fn pinboard_item_order_is_visible_movable_and_board_deletion_keeps_history() {
 
     store.delete_pinboard(board.id).expect("delete board");
     assert!(store.list_pinboards().expect("list boards").is_empty());
+    assert!(store.list_pinboard_tabs().expect("list tabs").is_empty());
     assert!(store.get_clip(newer.id).expect("newer remains").is_some());
     assert!(store.get_clip(older.id).expect("older remains").is_some());
 }
@@ -1730,6 +1738,43 @@ fn restores_and_migrates_a_previous_schema_backup_in_memory() {
 }
 
 #[test]
+fn source_bundles_require_every_live_clip_and_preserve_first_seen_order() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let first = store
+        .insert_capture(&capture("first", 3))
+        .expect("first")
+        .id;
+    let mut browser = capture("second", 2);
+    browser.source.bundle_identifier = "com.example.browser".into();
+    let second = store.insert_capture(&browser).expect("browser").id;
+    let third = store
+        .insert_capture(&capture("third", 1))
+        .expect("third")
+        .id;
+    let before = store.history_revision().expect("before");
+    assert_eq!(
+        store
+            .source_bundle_ids(&[second, first, second, third])
+            .expect("sources"),
+        ["com.example.browser", "com.example.editor"]
+    );
+    assert_eq!(
+        store.source_bundle_ids(&[first, second]).expect("reversed"),
+        ["com.example.editor", "com.example.browser"]
+    );
+    assert!(matches!(
+        store.source_bundle_ids(&[first, ClipId::new(), second]),
+        Err(StorageError::NotFound)
+    ));
+    assert_eq!(store.history_revision().expect("after"), before);
+    store.delete_clip(third, Utc::now()).expect("delete");
+    assert!(matches!(
+        store.source_bundle_ids(&[first, second, third]),
+        Err(StorageError::NotFound)
+    ));
+}
+
+#[test]
 fn combines_source_device_date_filters_and_reports_facets() {
     let store = SqliteStore::open_in_memory().expect("open database");
     let older = capture("older editor item", 172_800);
@@ -1917,6 +1962,31 @@ fn opening_position_upgrades_and_bookmark_survives_restart_without_clobbering_pr
         },
     };
     store.save_rail_position(&position).expect("bookmark");
+    let observer = rusqlite::Connection::open(&path).expect("observe bookmark writes");
+    let version = || {
+        observer
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .expect("database revision")
+    };
+    let before = version();
+    store.save_rail_position(&position).expect("same bookmark");
+    assert_eq!(
+        version(),
+        before,
+        "unchanged selection must not dirty the WAL"
+    );
+    let mut alternate = position.clone();
+    alternate.clip_id = paste_domain::ClipId::new();
+    store.save_rail_position(&alternate).expect("new selection");
+    assert_ne!(version(), before);
+    assert_eq!(
+        store.load_rail_position().expect("new bookmark"),
+        Some(alternate)
+    );
+    store
+        .save_rail_position(&position)
+        .expect("restore bookmark");
+    drop(observer);
     store
         .save_opening_position(OpeningPosition::Last)
         .expect("mode");
@@ -2020,4 +2090,85 @@ fn desktop_option_saves_merge_with_latest_preferences_and_survive_restart() {
         serde_json::from_str::<DesktopOptionUpdate>(r#"{"option":"unknown","enabled":true}"#)
             .is_err()
     );
+}
+
+#[test]
+fn stale_preview_cannot_replace_a_new_render_or_reappear_after_deletion() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("history.db");
+    let renderer = SqliteStore::open(&path).expect("renderer");
+    let writer = SqliteStore::open(&path).expect("writer");
+    let old = renderer
+        .insert_capture(&capture("first revision", 1))
+        .expect("capture");
+    let edited = writer
+        .update_textual_clip(old.id, ContentKind::Text, "updated", "second revision")
+        .expect("edit");
+    let preview = CachedPreview {
+        media_type: "image/png".into(),
+        bytes: vec![2],
+        pixel_width: 1,
+        pixel_height: 1,
+    };
+    writer
+        .save_cached_preview(edited.id, &edited.content_hash, &preview)
+        .expect("new render");
+    assert!(matches!(
+        renderer.save_cached_preview(
+            old.id,
+            &old.content_hash,
+            &CachedPreview {
+                bytes: vec![1],
+                ..preview.clone()
+            }
+        ),
+        Err(StorageError::StalePreview)
+    ));
+    assert_eq!(
+        renderer
+            .load_cached_preview(edited.id, &edited.content_hash)
+            .expect("read"),
+        Some(preview.clone())
+    );
+    writer.delete_clip(edited.id, Utc::now()).expect("delete");
+    assert_eq!(
+        renderer
+            .load_cached_preview(edited.id, &edited.content_hash)
+            .expect("read"),
+        None
+    );
+    assert!(matches!(
+        renderer.save_cached_preview(edited.id, &edited.content_hash, &preview),
+        Err(StorageError::NotFound)
+    ));
+}
+
+#[test]
+fn history_revision_tracks_local_and_external_writes_without_dirtying_reads() {
+    let dir = tempfile::tempdir().expect("temporary store");
+    let path = dir.path().join("history.db");
+    let store = SqliteStore::open(&path).expect("open store");
+    let other = SqliteStore::open(&path).expect("independent connection");
+    let revision = || store.history_revision().expect("revision");
+    let initial = revision();
+    store
+        .list_history(paste_domain::SearchPage::default())
+        .expect("read");
+    assert_eq!(initial, revision());
+    let mut bookmark = paste_domain::RailPosition {
+        clip_id: paste_domain::ClipId::new(),
+        context: paste_domain::SearchContext::default(),
+    };
+    store.save_rail_position(&bookmark).expect("local change");
+    let local = revision();
+    assert_ne!(local.0, initial.0);
+    store.save_rail_position(&bookmark).expect("no change");
+    assert_eq!(local, revision());
+    bookmark.clip_id = paste_domain::ClipId::new();
+    other
+        .save_rail_position(&bookmark)
+        .expect("external change");
+    let external = revision();
+    assert_ne!(external.1, local.1);
+    assert_eq!(external, revision());
 }

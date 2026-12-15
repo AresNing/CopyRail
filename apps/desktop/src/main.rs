@@ -3,6 +3,9 @@ mod i18n;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "app/history.rs"]
+mod history;
 #[cfg(any(target_arch = "wasm32", test))]
 #[allow(dead_code)]
 mod workspace_protocol;

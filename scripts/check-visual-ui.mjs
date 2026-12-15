@@ -143,9 +143,23 @@ await withCompiledUiTest(async ({ page, evaluate, waitFor, fixture, screenshot, 
     await load(false, 2);
     screenshots.push(await screenshot(`visual-cards-${theme}-2x.png`));
   }
+  // Rendering an excerpt must leave the editor and full preview intact.
+  await evaluate(`window.sourceIconFixture.clips[0].searchable_text = '中🦀'.repeat(6000);
+    window.dragEventFixture.emit('history-changed', {clipIds: []});`);
+  await waitFor(`document.querySelector('.clip-card .card-summary').textContent === '12000 字符'`);
+  assert.equal(await evaluate(`document.querySelector('.clip-card .card-preview').textContent`),
+    '中🦀'.repeat(256) + '…');
+  await evaluate(`document.querySelector('.clip-card').click()`);
+  await key(' ', 'Space', 32);
+  await waitFor(`document.querySelector('.preview-text')?.textContent === '中🦀'.repeat(6000)`);
+  await key('Escape', 'Escape', 27);
+  await waitFor(`!document.querySelector('.preview-overlay') && !window.previewFrameFixture.open`);
+  await evaluate(`document.querySelector('[title="编辑选中内容"]').click()`);
+  await waitFor(`document.querySelector('.content-editor textarea')?.value === '中🦀'.repeat(6000)`);
+  await key('Escape', 'Escape', 27);
   const report = {
     result: 'passed', browser, nativeEndToEnd: false, originalPixelDiff: null,
-    checks: ['real compiled WASM', '8 synthetic mixed-content cards', 'light/dark expanded and compact at 1x/2x', 'text escaping', 'prefixed and bare hex use canonical RGB swatches', 'image dimensions', 'preview keyboard open/close', 'multi-selection and active Stack', 'editor/settings controls reachable', 'opaque-surface text contrast >= 4.5', 'reduced transparency and motion', 'high contrast'],
+    checks: ['real compiled WASM', '8 synthetic mixed-content cards', 'bounded Unicode excerpt with full editor and reader text', 'light/dark expanded and compact at 1x/2x', 'text escaping', 'prefixed and bare hex use canonical RGB swatches', 'image dimensions', 'preview keyboard open/close', 'multi-selection and active Stack', 'editor/settings controls reachable', 'opaque-surface text contrast >= 4.5', 'reduced transparency and motion', 'high contrast'],
     assetSha256: assetsBefore,
     minimumOpaqueTextContrast: Math.min(...contrasts.map(row => row.ratio)), contrasts, screenshots,
   };

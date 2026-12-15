@@ -18,6 +18,12 @@ test('complete visible four-board fixture passes only its narrow scope', () => {
   assert.equal(report.nativeEndToEnd, false);
   assert.deepEqual(report.summary.coveredOrdinals, [0, 1, 2, 3]);
 });
+test('default layout requires an explicit non-PDF fixture identity', () => {
+  const trace = fixture().replace('compact=true', 'compact=false');
+  assert.equal(analyzeNativeTabTrace(trace, 'dark').result, 'passed');
+  assert.equal(analyzeNativeTabTrace(trace.replace('Native UI test layout: compact=false pdf=false\n', ''), 'dark').result, 'failed');
+  assert.equal(analyzeNativeTabTrace(trace.replace('pdf=false', 'pdf=true'), 'dark').result, 'failed');
+});
 test('native focus cannot promote a hidden frozen document to acceptance', () => {
   const report = analyzeNativeTabTrace(fixture(s => { s.visible = false; s.timeline_ms = 121; }), 'dark');
   assert.equal(report.result, 'incomplete');

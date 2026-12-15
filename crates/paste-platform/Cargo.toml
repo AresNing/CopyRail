@@ -15,9 +15,10 @@ thiserror.workspace = true
 core-graphics.workspace = true
 macos-accessibility-client.workspace = true
 objc2.workspace = true
-objc2-app-kit = { workspace = true, features = ["NSApplication"] }
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSResponder"] }
 objc2-foundation.workspace = true
 objc2-vision.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 uuid.workspace = true

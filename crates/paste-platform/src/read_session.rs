@@ -76,6 +76,14 @@ fn read_snapshot(
     device: &DeviceMetadata,
 ) -> Result<ClipboardPoll, ClipboardError> {
     let source = access.source();
+    // Excluded applications take precedence over all inventory checks. Don't
+    // ask their providers to enumerate items, types or delayed data.
+    if policy.excludes_source(&source) {
+        return Ok(ClipboardPoll::Ignored {
+            change_count,
+            reason: crate::IgnoreReason::ExcludedApplication,
+        });
+    }
     let native_items = access.items().ok_or(ClipboardError::Unavailable)?;
     let item_types = native_items.iter().map(|item| access.types(item)).collect();
     let descriptor = PasteboardDescriptor {
@@ -83,7 +91,7 @@ fn read_snapshot(
         source,
         item_types,
     };
-    if let Some(reason) = policy.evaluate(&descriptor) {
+    if let Some(reason) = policy.evaluate_types(&descriptor.item_types) {
         return Ok(ClipboardPoll::Ignored {
             change_count,
             reason,
@@ -95,30 +103,42 @@ fn read_snapshot(
             limit: limits.max_items,
         });
     }
-    let mut total_bytes = 0usize;
-    let mut items = Vec::with_capacity(native_items.len());
-    for (native_item, types) in native_items.iter().zip(&descriptor.item_types) {
+    // Reject a bad inventory before copying any potentially large payload.
+    for types in &descriptor.item_types {
         if types.len() > limits.max_representations_per_item {
             return Err(ClipboardError::TooManyRepresentations {
                 actual: types.len(),
                 limit: limits.max_representations_per_item,
             });
         }
+        if types
+            .iter()
+            .any(|uti| !paste_domain::valid_native_type(uti))
+        {
+            return Err(ClipboardError::InvalidNativeType);
+        }
+    }
+    let mut total_bytes = 0usize;
+    let mut items = Vec::with_capacity(native_items.len());
+    for (native_item, types) in native_items.iter().zip(&descriptor.item_types) {
         let mut representations = Vec::with_capacity(types.len());
         for uti in types {
-            if !paste_domain::valid_native_type(uti) {
-                return Err(ClipboardError::InvalidNativeType);
+            // These types signal policy via presence alone. Their data is
+            // never exported as a captured representation.
+            if crate::clipboard::is_policy_marker(uti) {
+                continue;
             }
             if let Some(data) = access.data(native_item, uti) {
-                if data.byte_len() > limits.max_representation_bytes {
+                let len = data.byte_len();
+                if len > limits.max_representation_bytes {
                     return Err(ClipboardError::RepresentationTooLarge {
                         uti: uti.clone(),
-                        actual: data.byte_len(),
+                        actual: len,
                         limit: limits.max_representation_bytes,
                     });
                 }
                 total_bytes = total_bytes
-                    .checked_add(data.byte_len())
+                    .checked_add(len)
                     .ok_or(ClipboardError::SizeOverflow)?;
                 if total_bytes > limits.max_total_bytes {
                     return Err(ClipboardError::SnapshotTooLarge {
@@ -137,11 +157,11 @@ fn read_snapshot(
     // changeCount tracks ownership, not every in-place data/type update. Catch
     // a changed inventory (including late privacy markers) before publishing.
     // Equal inventories cannot prove same-owner bytes were never modified.
-    let final_types = native_items
+    if native_items
         .iter()
-        .map(|item| access.types(item))
-        .collect::<Vec<_>>();
-    if final_types != descriptor.item_types {
+        .zip(&descriptor.item_types)
+        .any(|(item, expected)| access.types(item) != *expected)
+    {
         return Err(ClipboardError::ChangedDuringRead);
     }
     captures_from_raw(
@@ -175,6 +195,7 @@ mod tests {
         conceal_on_data: Cell<bool>,
         item_reads: Cell<usize>,
         data_reads: Cell<usize>,
+        extra_type: Option<&'static str>,
     }
     impl Source {
         fn new() -> Self {
@@ -187,6 +208,7 @@ mod tests {
                 conceal_on_data: Cell::new(false),
                 item_reads: Cell::new(0),
                 data_reads: Cell::new(0),
+                extra_type: None,
             }
         }
     }
@@ -239,6 +261,9 @@ mod tests {
                 .iter()
                 .map(|(uti, _)| uti.clone())
                 .collect::<Vec<_>>();
+            if let Some(extra) = self.extra_type {
+                types.push(extra.to_owned());
+            }
             if self.concealed_in_place.get() && !types.iter().any(|uti| uti == CONCEALED_TYPE) {
                 types.push(CONCEALED_TYPE.into());
             }
@@ -278,6 +303,53 @@ mod tests {
                 display_name: "Synthetic Mac".into(),
             },
         )
+    }
+
+    #[test]
+    fn excluded_source_never_enumerates_items_or_requests_data() {
+        let source = Source::new();
+        let mut cursor = ReadCursor::new(7, true);
+        let mut policy = ClipboardPrivacyPolicy::default();
+        policy.exclude_bundle_id("UNKNOWN");
+        let device = DeviceMetadata {
+            id: DeviceId::from_uuid(uuid::Uuid::nil()),
+            display_name: "Synthetic Mac".into(),
+        };
+        assert_eq!(
+            cursor.poll(&source, &policy, CaptureLimits::default(), &device),
+            Ok(ClipboardPoll::Ignored {
+                change_count: 7,
+                reason: IgnoreReason::ExcludedApplication,
+            })
+        );
+        assert_eq!(poll(&mut cursor, &source), Ok(ClipboardPoll::Unchanged));
+        assert_eq!(source.item_reads.get(), 0);
+        assert_eq!(source.data_reads.get(), 0);
+    }
+
+    #[test]
+    fn invalid_trailing_type_prevents_all_payload_requests() {
+        let mut source = Source::new();
+        source.extra_type = Some("invalid\nidentifier");
+        let mut cursor = ReadCursor::new(7, true);
+        assert_eq!(
+            poll(&mut cursor, &source),
+            Err(ClipboardError::InvalidNativeType)
+        );
+        assert_eq!(source.data_reads.get(), 0);
+    }
+
+    #[test]
+    fn policy_markers_do_not_trigger_delayed_payload_requests() {
+        let mut source = Source::new();
+        source.extra_type = Some(crate::clipboard::AUTO_GENERATED_TYPE);
+        let mut cursor = ReadCursor::new(7, true);
+        let ClipboardPoll::Captured { items, .. } = poll(&mut cursor, &source).expect("capture")
+        else {
+            panic!("allowed data should be captured");
+        };
+        assert_eq!(items[0].representations.len(), 2);
+        assert_eq!(source.data_reads.get(), 2);
     }
 
     #[test]

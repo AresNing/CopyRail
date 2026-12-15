@@ -9,40 +9,45 @@ use std::collections::VecDeque;
 pub struct LayoutPublisher {
     session: Option<String>,
     revision: u32,
-    last: Option<DragLayout>,
-    pending: Option<LayoutUpdate>,
+    latest: Option<DragLayout>,
+    pending: bool,
     in_flight: bool,
 }
 
 impl LayoutPublisher {
     pub fn observe(&mut self, id: &str, layout: DragLayout) -> Option<LayoutUpdate> {
-        if id.is_empty() || id.len() > 64 || !layout.valid() {
+        if id.is_empty() || id.len() > 64 {
             return None;
         }
-        if self.session.as_deref() != Some(id) {
+        let same_session = self.session.as_deref() == Some(id);
+        if same_session && self.latest.as_ref() == Some(&layout) {
+            return None;
+        }
+        if !layout.valid() {
+            return None;
+        }
+        if !same_session {
             self.session = Some(id.to_owned());
             self.revision = 0;
-            self.last = None;
-            self.pending = None;
-        }
-        if self.last.as_ref() == Some(&layout) {
-            return None;
         }
         self.revision = self.revision.checked_add(1)?;
-        self.last = Some(layout.clone());
-        self.pending = Some(LayoutUpdate {
-            session_id: id.to_owned(),
-            revision: self.revision,
-            layout,
-        });
+        self.latest = Some(layout);
+        self.pending = true;
         self.take_next()
     }
 
     fn take_next(&mut self) -> Option<LayoutUpdate> {
-        if self.in_flight {
+        if self.in_flight || !self.pending {
             return None;
         }
-        let next = self.pending.take()?;
+        // Only copy the geometry that actually crosses IPC. Intermediate
+        // scroll positions can replace each other while a request is in flight.
+        let next = LayoutUpdate {
+            session_id: self.session.clone()?,
+            revision: self.revision,
+            layout: self.latest.clone()?,
+        };
+        self.pending = false;
         self.in_flight = true;
         Some(next)
     }
@@ -55,8 +60,8 @@ impl LayoutPublisher {
     pub fn finish(&mut self, id: &str) {
         if self.session.as_deref() == Some(id) {
             self.session = None;
-            self.last = None;
-            self.pending = None;
+            self.latest = None;
+            self.pending = false;
         }
     }
 }
@@ -108,7 +113,7 @@ impl DragLifecycle {
             if current {
                 self.active = None;
             }
-        } else if phase != "leave" {
+        } else if phase != "leave" && self.active.is_none() {
             self.active = Some(id.to_owned());
         }
         Some(current)
@@ -168,6 +173,26 @@ mod tests {
             publisher.complete().is_none(),
             "cancel discards queued layout"
         );
+    }
+    #[test]
+    fn invalid_or_duplicate_layout_does_not_displace_a_pending_update() {
+        let mut publisher = LayoutPublisher::default();
+        let mut layout = DragLayout {
+            width: 1440.0,
+            height: 248.0,
+            ..Default::default()
+        };
+        assert!(publisher.observe("active", layout.clone()).is_some());
+        layout.width = 1280.0;
+        assert!(publisher.observe("active", layout.clone()).is_none());
+        assert!(publisher.observe("active", layout.clone()).is_none());
+        assert!(publisher.observe("stale", DragLayout::default()).is_none());
+        let next = publisher.complete().expect("queued valid snapshot");
+        assert_eq!(next.session_id, "active");
+        assert_eq!(next.layout, layout);
+        assert_eq!(next.revision, 2);
+        assert!(publisher.complete().is_none());
+        assert!(publisher.observe("active", layout).is_none());
     }
     #[test]
     fn ended_hover_and_old_completion_do_not_corrupt_new_drag() {

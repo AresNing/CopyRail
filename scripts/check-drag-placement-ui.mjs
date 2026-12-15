@@ -66,6 +66,26 @@ await withCompiledUiTest(async ({page,evaluate,waitFor,fixture,screenshot,browse
   await emit('pasters-internal-drag',{...third,phase:'enter',x:edge.x,y:edge.y});
   assert.ok(await evaluate(`document.querySelector('.card-track').scrollLeft > ${edge.left}`),'native drag edge scroll must not snap back to the old card');
   await waitFor(`window.updates.some(u=>u.session_id==='${third.sessionId}' && u.layout.width===640 && u.layout.timeline?.cards.some(c=>c.bounds.x<20))`);
+  // Leave the first card's right edge inside the timeline padding, just
+  // outside the scroll viewport. Both the native layout and the WebView
+  // must exclude that card and reject the padding as an insertion point.
+  const clipped = await evaluate(`(() => {
+    const track = document.querySelector('.card-track');
+    const first = track.querySelector('[data-drop-clip]');
+    const rect = track.getBoundingClientRect();
+    track.scrollLeft += first.getBoundingClientRect().right - rect.left + 4;
+    return {
+      id: first.dataset.dropClip, right: first.getBoundingClientRect().right,
+      left: rect.left, y: rect.top + rect.height / 2, revision: window.updates.at(-1).revision,
+    };
+  })()`);
+  assert.ok(clipped.right > 0 && clipped.right < clipped.left, 'first card must be clipped by the track');
+  await emit('pasters-internal-drag',{...third,phase:'over',x:clipped.left - 2,y:clipped.y});
+  await waitFor(`window.updates.at(-1).revision > ${clipped.revision}`);
+  const scrolled = await evaluate(`window.updates.at(-1).layout.timeline`);
+  assert.equal(scrolled.bounds.x, clipped.left);
+  assert.ok(scrolled.cards.length && !scrolled.cards.some(card => card.id === clipped.id));
+  assert.equal(await evaluate(`document.querySelectorAll('.drop-before,.drop-after,.drop-append').length`),0);
   await emit('pasters-drag-ended',{sessionId:third.sessionId,cancelled:true});
   assert.notEqual(await evaluate(`getComputedStyle(document.querySelector('.card-track')).scrollSnapType`),'none','normal scroll snapping is restored after drag');
   await evaluate(`document.querySelector('.pinboards button').click()`);
@@ -80,6 +100,7 @@ await withCompiledUiTest(async ({page,evaluate,waitFor,fixture,screenshot,browse
     'toolbar clears feedback; gap drop produces B,A,C,D rather than append-at-end',
     'native/DOM before-after mismatch in the same board rejects placement',
     'edge scroll advances while dragging and restores normal snap afterwards',
+    'the clipped track excludes hidden cards and rejects drops in the outer padding',
     'AppKit-owned feedback suppresses duplicate DOM markers; fallback still draws',
   ]};
   await writeFile(join(artifacts,'drag-placement-report.json'),JSON.stringify(report,null,2)+'\n');

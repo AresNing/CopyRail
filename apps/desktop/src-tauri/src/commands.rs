@@ -1,11 +1,10 @@
 use std::{collections::HashSet, path::Path, str::FromStr, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{TimeZone, Utc};
+use chrono::Utc;
 use paste_domain::{
-    CapturePreferences, ClipId, ClipItem, ContentKind, DesktopPreferences, DeviceId, Pinboard,
-    PinboardId, RepresentationKind, SearchFacets, SearchFilters, SearchPage, SearchQuery,
-    SourceApplication,
+    CapturePreferences, ClipId, ClipItem, ContentKind, DesktopPreferences, Pinboard, PinboardId,
+    RepresentationKind, SourceApplication,
 };
 use paste_storage::{CachedPreview, SharedConflictResolution, SyncConflictResolution};
 use serde::{Deserialize, Serialize};
@@ -18,6 +17,8 @@ use crate::{
     capture_service::CaptureStatus,
     window::{apply_desktop_preferences, hide_main_window, show_main_window},
 };
+
+pub(crate) mod history;
 
 type ApiResult<T> = Result<T, ApiError>;
 
@@ -44,20 +45,27 @@ pub async fn get_source_icons(
     if window.label() != "main" {
         return Err(ApiError::invalid("来源图标只允许主窗口有界读取。"));
     }
-    let bundles = source_icon_keys(&state.store, request.clip_ids)?;
-    let mut result = Vec::new();
+    let bundles = history::read(&state.store, move |store| {
+        source_icon_keys(store, request.clip_ids)
+    })
+    .await?;
+    let mut result = Vec::with_capacity(bundles.len());
     for bundle_identifier in bundles {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let key = bundle_identifier.clone();
-        // One icon per run-loop job so a batch cannot monopolize the main thread.
-        app.run_on_main_thread(move || {
-            let _ = sender.send(crate::app_icons::load(&key).unwrap_or(None));
-        })
-        .map_err(ApiError::storage)?;
-        let png = receiver.await.map_err(ApiError::storage)?;
+        let png = if let Some(cached) = crate::app_icons::cached_result(&bundle_identifier) {
+            cached
+        } else {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            let key = bundle_identifier.clone();
+            // One cold icon per run-loop job so a batch cannot monopolize the main thread.
+            app.run_on_main_thread(move || {
+                let _ = sender.send(crate::app_icons::load(&key).unwrap_or(None));
+            })
+            .map_err(ApiError::storage)?;
+            receiver.await.map_err(ApiError::storage)?
+        };
         result.push(SourceIconResult {
             bundle_identifier,
-            data_url: png.map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))),
+            data_url: png.map(|png| data_url("image/png", &png)),
         });
     }
     Ok(result)
@@ -73,18 +81,10 @@ fn source_icon_keys(
     let ids = parse_clip_ids(values)?;
     // Resolve the entire selection before native IO. The caller cannot pass
     // arbitrary application identifiers or paths to probe installed apps.
-    let mut seen = HashSet::new();
-    let mut bundles = Vec::new();
-    for id in ids {
-        let clip = store
-            .get_clip(id)
-            .map_err(ApiError::storage)?
-            .ok_or_else(|| ApiError::invalid("来源条目已不存在。"))?;
-        if seen.insert(clip.source.bundle_identifier.clone()) {
-            bundles.push(clip.source.bundle_identifier);
-        }
-    }
-    Ok(bundles)
+    store.source_bundle_ids(&ids).map_err(|error| match error {
+        paste_storage::StorageError::NotFound => ApiError::invalid("来源条目已不存在。"),
+        other => ApiError::storage(other),
+    })
 }
 
 #[derive(Deserialize)]
@@ -308,25 +308,6 @@ impl ApiError {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct HistoryRequest {
-    limit: u32,
-    offset: u32,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SearchRequest {
-    text: String,
-    pinboard_id: Option<String>,
-    content_kinds: Vec<paste_domain::ContentKind>,
-    source_bundle_ids: Vec<String>,
-    device_ids: Vec<String>,
-    copied_after_ms: Option<i64>,
-    copied_before_ms: Option<i64>,
-    limit: u32,
-    offset: u32,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct PauseRequest {
     minutes: Option<u32>,
 }
@@ -479,12 +460,6 @@ pub struct StartDragRequest {
 #[serde(rename_all = "camelCase")]
 pub struct BackupActionResult {
     path: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistoryPositionResult {
-    position: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -963,100 +938,6 @@ fn mcp_connection_configuration(
 }
 
 #[tauri::command]
-pub fn list_history(
-    _window: WebviewWindow,
-    state: State<'_, DesktopState>,
-    request: HistoryRequest,
-) -> ApiResult<Vec<ClipItem>> {
-    #[cfg(debug_assertions)]
-    if let Some(profile) = &state.native_test {
-        profile.tab_diagnostics.observe(&_window, None, false);
-    }
-    state
-        .store
-        .list_history(SearchPage::new(request.limit, request.offset))
-        .map_err(ApiError::storage)
-}
-
-#[tauri::command]
-pub fn search_history(
-    _window: WebviewWindow,
-    state: State<'_, DesktopState>,
-    request: SearchRequest,
-) -> ApiResult<Vec<ClipItem>> {
-    let pinboard_ids: Vec<PinboardId> = request
-        .pinboard_id
-        .map(|value| {
-            PinboardId::from_str(&value).map_err(|error| ApiError::invalid(error.to_string()))
-        })
-        .transpose()?
-        .into_iter()
-        .collect();
-    #[cfg(debug_assertions)]
-    if let Some(profile) = &state.native_test {
-        let search = !request.text.is_empty()
-            || !request.content_kinds.is_empty()
-            || !request.source_bundle_ids.is_empty()
-            || !request.device_ids.is_empty()
-            || request.copied_after_ms.is_some()
-            || request.copied_before_ms.is_some();
-        profile
-            .tab_diagnostics
-            .observe(&_window, pinboard_ids.first().copied(), search);
-    }
-    let device_ids = request
-        .device_ids
-        .into_iter()
-        .map(|value| {
-            DeviceId::from_str(&value).map_err(|error| ApiError::invalid(error.to_string()))
-        })
-        .collect::<ApiResult<Vec<_>>>()?;
-    let copied_after = request.copied_after_ms.map(parse_timestamp).transpose()?;
-    let copied_before = request.copied_before_ms.map(parse_timestamp).transpose()?;
-    state
-        .store
-        .search_items(
-            &SearchQuery {
-                text: request.text,
-                filters: SearchFilters {
-                    pinboard_ids,
-                    content_kinds: request.content_kinds,
-                    source_bundle_ids: request.source_bundle_ids,
-                    device_ids,
-                    copied_after,
-                    copied_before,
-                },
-            },
-            SearchPage::new(request.limit, request.offset),
-        )
-        .map_err(ApiError::storage)
-}
-
-#[tauri::command]
-pub fn list_search_facets(state: State<'_, DesktopState>) -> ApiResult<SearchFacets> {
-    state.store.list_search_facets().map_err(ApiError::storage)
-}
-
-#[tauri::command]
-pub fn history_position(
-    state: State<'_, DesktopState>,
-    request: ClipRequest,
-) -> ApiResult<HistoryPositionResult> {
-    let clip_id =
-        ClipId::from_str(&request.clip_id).map_err(|error| ApiError::invalid(error.to_string()))?;
-    state
-        .store
-        .history_position(clip_id)
-        .map(|position| HistoryPositionResult { position })
-        .map_err(ApiError::storage)
-}
-
-#[tauri::command]
-pub fn list_pinboards(state: State<'_, DesktopState>) -> ApiResult<Vec<Pinboard>> {
-    state.store.list_pinboards().map_err(ApiError::storage)
-}
-
-#[tauri::command]
 pub fn create_pinboard(
     state: State<'_, DesktopState>,
     request: PinboardRequest,
@@ -1300,29 +1181,67 @@ pub async fn get_clip_thumbnail(
     }
     let clip_id =
         ClipId::from_str(&request.clip_id).map_err(|error| ApiError::invalid(error.to_string()))?;
-    // Raster work is not performed in WebKit's/main AppKit event loop. One
-    // decoder at a time bounds concurrent native PDF/image resource usage.
-    static RASTER_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let permit = RASTER_GATE.acquire().await.map_err(ApiError::preview)?;
-    let store = std::sync::Arc::clone(&state.store);
+    load_preview(&state.store, clip_id, PreviewMode::Thumbnail).await
+}
+
+#[tauri::command]
+pub async fn get_clip_preview(
+    state: State<'_, DesktopState>,
+    request: PreviewRequest,
+) -> ApiResult<PreviewResult> {
+    let clip_id =
+        ClipId::from_str(&request.clip_id).map_err(|error| ApiError::invalid(error.to_string()))?;
+    load_preview(&state.store, clip_id, PreviewMode::Full).await
+}
+
+enum PreviewMode {
+    Thumbnail,
+    Full,
+}
+
+async fn load_preview(
+    store: &std::sync::Arc<paste_storage::SqliteStore>,
+    clip_id: ClipId,
+    mode: PreviewMode,
+) -> ApiResult<PreviewResult> {
+    // Keep at most one rail prefetch in the decoder queue. Opening a preview
+    // then waits for the active thumbnail, never a whole page of thumbnails.
+    use tokio::sync::Semaphore;
+    static PREFETCH: Semaphore = Semaphore::const_new(1);
+    static DECODER: Semaphore = Semaphore::const_new(1);
+    let prefetch = match mode {
+        PreviewMode::Thumbnail => Some(PREFETCH.acquire().await.map_err(ApiError::preview)?),
+        PreviewMode::Full => None,
+    };
+    let permit = DECODER.acquire().await.map_err(ApiError::preview)?;
+    let store = std::sync::Arc::clone(store);
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        load_thumbnail(&store, clip_id).map(|preview| preview_result(clip_id, preview))
+        // Hold both permits through cache lookup, decode and encoding, even if
+        // the calling WebView is closed while the worker is still running.
+        let _permits = (prefetch, permit);
+        let item = store
+            .get_clip(clip_id)
+            .map_err(ApiError::storage)?
+            .ok_or_else(|| ApiError::invalid("preview item does not exist"))?;
+        match (mode, item.content_kind) {
+            (PreviewMode::Full, ContentKind::Pdf) => load_pdf_preview(&store, clip_id),
+            (_, ContentKind::Image | ContentKind::Pdf) => {
+                load_thumbnail(&store, &item).map(|preview| preview_result(clip_id, preview))
+            }
+            (PreviewMode::Thumbnail, _) => Err(ApiError::preview(
+                "this content type has no raster thumbnail",
+            )),
+            (PreviewMode::Full, _) => Err(ApiError::preview(
+                "this content type uses the built-in text preview",
+            )),
+        }
     })
     .await
     .map_err(ApiError::preview)?
 }
 
-fn load_thumbnail(store: &paste_storage::SqliteStore, clip_id: ClipId) -> ApiResult<CachedPreview> {
-    let item = store
-        .get_clip(clip_id)
-        .map_err(ApiError::storage)?
-        .ok_or_else(|| ApiError::invalid("preview item does not exist"))?;
-    if !matches!(item.content_kind, ContentKind::Image | ContentKind::Pdf) {
-        return Err(ApiError::preview(
-            "this content type has no raster thumbnail",
-        ));
-    }
+fn load_thumbnail(store: &paste_storage::SqliteStore, item: &ClipItem) -> ApiResult<CachedPreview> {
+    let clip_id = item.id;
     if let Some(preview) = store
         .load_cached_preview(clip_id, &item.content_hash)
         .map_err(ApiError::storage)?
@@ -1342,13 +1261,7 @@ fn load_thumbnail(store: &paste_storage::SqliteStore, clip_id: ClipId) -> ApiRes
         paste_platform::generate_image_thumbnail(&representations, 1_200, 900)
             .map_err(ApiError::preview)?
     };
-    if store
-        .get_clip(clip_id)
-        .map_err(ApiError::storage)?
-        .is_none_or(|current| current.content_hash != item.content_hash)
-    {
-        return Err(ApiError::preview("内容已变化，请重新生成缩略图。"));
-    }
+    drop(representations);
     let preview = CachedPreview {
         media_type: generated.media_type,
         bytes: generated.bytes,
@@ -1357,66 +1270,13 @@ fn load_thumbnail(store: &paste_storage::SqliteStore, clip_id: ClipId) -> ApiRes
     };
     store
         .save_cached_preview(clip_id, &item.content_hash, &preview)
-        .map_err(ApiError::storage)?;
+        .map_err(|error| match error {
+            paste_storage::StorageError::StalePreview | paste_storage::StorageError::NotFound => {
+                ApiError::preview("内容已变化，请重新生成缩略图。")
+            }
+            other => ApiError::storage(other),
+        })?;
     Ok(preview)
-}
-
-#[tauri::command]
-pub async fn get_clip_preview(
-    state: State<'_, DesktopState>,
-    request: PreviewRequest,
-) -> ApiResult<PreviewResult> {
-    let clip_id =
-        ClipId::from_str(&request.clip_id).map_err(|error| ApiError::invalid(error.to_string()))?;
-    let item = state
-        .store
-        .get_clip(clip_id)
-        .map_err(ApiError::storage)?
-        .ok_or_else(|| ApiError::invalid("preview item does not exist"))?;
-
-    match item.content_kind {
-        ContentKind::Image => {
-            let preview = match state
-                .store
-                .load_cached_preview(clip_id, &item.content_hash)
-                .map_err(ApiError::storage)?
-            {
-                Some(preview) => preview,
-                None => {
-                    let representations = state
-                        .store
-                        .load_clipboard_payload(clip_id)
-                        .map_err(ApiError::storage)?;
-                    let generated =
-                        paste_platform::generate_image_thumbnail(&representations, 1_200, 900)
-                            .map_err(ApiError::preview)?;
-                    let preview = CachedPreview {
-                        media_type: generated.media_type,
-                        bytes: generated.bytes,
-                        pixel_width: generated.pixel_width,
-                        pixel_height: generated.pixel_height,
-                    };
-                    state
-                        .store
-                        .save_cached_preview(clip_id, &item.content_hash, &preview)
-                        .map_err(ApiError::storage)?;
-                    preview
-                }
-            };
-            Ok(preview_result(clip_id, preview))
-        }
-        ContentKind::Pdf => {
-            // CoreGraphics parsing and base64 allocation must not run on the
-            // window event loop or stall async command dispatch.
-            let store = std::sync::Arc::clone(&state.store);
-            tokio::task::spawn_blocking(move || load_pdf_preview(&store, clip_id))
-                .await
-                .map_err(ApiError::preview)?
-        }
-        _ => Err(ApiError::preview(
-            "this content type uses the built-in text preview",
-        )),
-    }
 }
 
 fn load_pdf_preview(
@@ -1569,15 +1429,23 @@ fn parse_link_preview_url(raw_url: &str) -> ApiResult<url::Url> {
 fn preview_result(clip_id: ClipId, preview: CachedPreview) -> PreviewResult {
     PreviewResult {
         clip_id: clip_id.to_string(),
-        media_type: preview.media_type.clone(),
         data_url: data_url(&preview.media_type, &preview.bytes),
+        media_type: preview.media_type,
         pixel_width: preview.pixel_width,
         pixel_height: preview.pixel_height,
     }
 }
 
 fn data_url(media_type: &str, bytes: &[u8]) -> String {
-    format!("data:{media_type};base64,{}", STANDARD.encode(bytes))
+    // A 12 MiB PDF encodes to 16 MiB. Append directly to the final buffer.
+    let mut url = String::with_capacity(
+        "data:;base64,".len() + media_type.len() + bytes.len().div_ceil(3) * 4,
+    );
+    url.push_str("data:");
+    url.push_str(media_type);
+    url.push_str(";base64,");
+    STANDARD.encode_string(bytes, &mut url);
+    url
 }
 
 #[tauri::command]
@@ -1996,7 +1864,12 @@ async fn restore_items(
             ));
         }
         let count = paste_platform::MacClipboardWriter::write_many(&representations, mode)
-            .map_err(ApiError::storage)?;
+            .map_err(|error| match error {
+                paste_platform::ClipboardError::WriteUnconfirmed => {
+                    ApiError::invalid("无法确认系统剪贴板仍是所选内容，操作已停止，请重新选择。")
+                }
+                other => ApiError::storage(other),
+            })?;
         if !paste {
             return Ok((count, None));
         }
@@ -2148,12 +2021,6 @@ fn parse_clip_ids(values: Vec<String>) -> ApiResult<Vec<ClipId>> {
     Ok(result)
 }
 
-fn parse_timestamp(milliseconds: i64) -> ApiResult<chrono::DateTime<Utc>> {
-    Utc.timestamp_millis_opt(milliseconds)
-        .single()
-        .ok_or_else(|| ApiError::invalid("timestamp is outside the supported range"))
-}
-
 #[tauri::command]
 pub fn get_capture_preferences(state: State<'_, DesktopState>) -> ApiResult<CapturePreferences> {
     state
@@ -2239,26 +2106,6 @@ pub fn set_opening_position(
         .map_err(ApiError::storage)?;
     let _ = tauri::Emitter::emit(&app, "pasters-preferences-changed", ());
     Ok(saved)
-}
-
-#[tauri::command]
-pub fn get_rail_opening(
-    state: State<'_, DesktopState>,
-) -> ApiResult<(
-    paste_domain::OpeningPosition,
-    Option<paste_domain::RailPosition>,
-)> {
-    Ok((
-        state
-            .store
-            .load_desktop_preferences()
-            .map_err(ApiError::storage)?
-            .opening_position,
-        state
-            .store
-            .load_rail_position()
-            .map_err(ApiError::storage)?,
-    ))
 }
 
 #[tauri::command]
@@ -2472,12 +2319,76 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn pdf_thumbnail_cache_preserves_original_document_export_and_outbox() {
+    fn data_urls_keep_the_exact_media_type_and_base64_padding() {
+        for (input, output) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v")] {
+            assert_eq!(
+                super::data_url("image/png", input.as_bytes()),
+                format!("data:image/png;base64,{output}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn image_reader_and_rail_share_a_revision_checked_preview() {
+        use super::{PreviewMode, load_preview};
         use paste_domain::{
             CaptureFlags, CapturedItem, CapturedRepresentation, RepresentationKind,
             SourceApplication,
         };
-        let store = paste_storage::SqliteStore::open_in_memory().expect("synthetic store");
+
+        let store = std::sync::Arc::new(
+            paste_storage::SqliteStore::open_in_memory().expect("synthetic store"),
+        );
+        let item = store
+            .insert_capture(&CapturedItem {
+                captured_at: chrono::Utc::now(),
+                source: SourceApplication::unknown(),
+                device: store.get_or_create_device("Synthetic Mac").expect("device"),
+                flags: CaptureFlags::default(),
+                representations: vec![CapturedRepresentation {
+                    kind: RepresentationKind::Png,
+                    native_type: None,
+                    mime_type: Some("image/png".into()),
+                    file_name: None,
+                    bytes: include_bytes!("../generated-icons/32x32.png").to_vec(),
+                }],
+            })
+            .expect("capture");
+        let (rail, reader) = tokio::join!(
+            load_preview(&store, item.id, PreviewMode::Thumbnail),
+            load_preview(&store, item.id, PreviewMode::Full),
+        );
+        let cached = store
+            .load_cached_preview(item.id, &item.content_hash)
+            .expect("cache lookup")
+            .expect("cached image");
+        let expected = super::data_url("image/png", &cached.bytes);
+        for preview in [rail.expect("rail"), reader.expect("reader")] {
+            assert_eq!(preview.data_url, expected);
+            assert_eq!(preview.media_type, "image/png");
+            assert_eq!(preview.pixel_width, cached.pixel_width);
+            assert_eq!(preview.pixel_height, cached.pixel_height);
+        }
+        store
+            .delete_clip(item.id, chrono::Utc::now())
+            .expect("delete");
+        for mode in [PreviewMode::Thumbnail, PreviewMode::Full] {
+            let error = load_preview(&store, item.id, mode)
+                .await
+                .expect_err("deleted clip");
+            assert_eq!(error.code, "invalid_request");
+        }
+    }
+
+    #[tokio::test]
+    async fn pdf_thumbnail_cache_preserves_original_document_export_and_outbox() {
+        use paste_domain::{
+            CaptureFlags, CapturedItem, CapturedRepresentation, RepresentationKind,
+            SourceApplication,
+        };
+        let store = std::sync::Arc::new(
+            paste_storage::SqliteStore::open_in_memory().expect("synthetic store"),
+        );
         let original = CapturedRepresentation {
             kind: RepresentationKind::Pdf,
             native_type: Some("com.adobe.pdf".into()),
@@ -2499,14 +2410,17 @@ mod tests {
             .expect("queue")
             .operations
             .len();
-        let preview = super::load_thumbnail(&store, item.id).expect("first page");
+        let preview = super::load_preview(&store, item.id, super::PreviewMode::Thumbnail)
+            .await
+            .expect("first page");
         assert_eq!(preview.media_type, "image/png");
         assert_eq!((preview.pixel_width, preview.pixel_height), (600, 900));
         assert_eq!(
-            super::load_thumbnail(&store, item.id)
+            super::load_preview(&store, item.id, super::PreviewMode::Thumbnail)
+                .await
                 .expect("cached")
-                .bytes,
-            preview.bytes
+                .data_url,
+            preview.data_url
         );
         assert!(
             store
@@ -2579,13 +2493,7 @@ mod tests {
                 .expect("queue")
                 .operations
                 .len();
-            let preview_store = std::sync::Arc::clone(&store);
-            let clip_id = item.id;
-            let result = tokio::task::spawn_blocking(move || {
-                super::load_pdf_preview(&preview_store, clip_id)
-            })
-            .await
-            .expect("PDF parser worker");
+            let result = super::load_preview(&store, item.id, super::PreviewMode::Full).await;
             if valid {
                 let preview = result.expect("valid original PDF");
                 assert_eq!(preview.media_type, "application/pdf");
@@ -2618,13 +2526,17 @@ mod tests {
         let store = paste_storage::SqliteStore::open_in_memory().expect("synthetic store");
         let device = store.get_or_create_device("Synthetic Mac").expect("device");
         let mut ids = Vec::new();
-        for text in ["one", "two"] {
+        for (text, bundle) in [
+            ("one", "com.apple.TextEdit"),
+            ("two", "com.apple.finder"),
+            ("three", "com.apple.TextEdit"),
+        ] {
             let clip = store
                 .create_textual_item(
                     paste_domain::ContentKind::Text,
                     text,
                     paste_domain::SourceApplication {
-                        bundle_identifier: "com.apple.TextEdit".into(),
+                        bundle_identifier: bundle.into(),
                         display_name: "Synthetic source".into(),
                     },
                     device.clone(),
@@ -2637,9 +2549,11 @@ mod tests {
             .expect("before")
             .operations
             .len();
+        ids.swap(0, 1);
+        ids.push(ids[0].clone());
         assert_eq!(
             super::source_icon_keys(&store, ids.clone()).expect("keys"),
-            vec!["com.apple.TextEdit"]
+            ["com.apple.finder", "com.apple.TextEdit"]
         );
         assert_eq!(
             store
@@ -2649,8 +2563,16 @@ mod tests {
                 .len(),
             before
         );
-        ids.push(paste_domain::ClipId::new().to_string());
-        assert!(super::source_icon_keys(&store, ids).is_err());
+        let deleted = ids[2].parse().expect("clip ID");
+        store
+            .delete_clip(deleted, chrono::Utc::now())
+            .expect("delete");
+        for stale in [deleted, paste_domain::ClipId::new()] {
+            ids[2] = stale.to_string();
+            let error = super::source_icon_keys(&store, ids.clone()).expect_err("stale selection");
+            assert_eq!(error.code, "invalid_request");
+            assert_eq!(error.message, "来源条目已不存在。");
+        }
     }
 
     #[test]

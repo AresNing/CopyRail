@@ -72,13 +72,22 @@ git clone https://github.com/AresNing/CopyRail.git
 cd CopyRail
 rustup target add wasm32-unknown-unknown
 cargo install trunk --version 0.21.14 --locked
-cd apps/desktop
-../../scripts/trunk.sh build --config Trunk.toml
-cd ../..
-cargo run -p pasters-desktop --no-default-features --locked
+./scripts/dev.sh
 ```
 
-MVP 请保留 `--no-default-features`，以排除实验性的 CloudKit 传输。旧脚本 `scripts/dev.sh` 会启用默认特性，不是推荐的 MVP 启动入口。
+开发脚本将刚编译的前端嵌入调试版，无需启动 Trunk 服务器。脚本默认关闭实验性的 CloudKit 传输。运行 `./scripts/dev.sh --native-ui-test` 可用合成数据检查原生窗口。
+
+### 本地更新与验收
+
+在 Apple Silicon Mac 上安装 Node.js 22+ 和 Google Chrome 后，从仓库根目录执行以下命令。首次使用 `--setup` 下载 WASM 目标并按需安装 Trunk 和 Tauri CLI。
+
+```sh
+node scripts/update-local.mjs --setup
+```
+
+请在已登录 macOS 桌面的终端运行更新脚本。脚本在临时目录中构建工作区源码，运行脚本测试、Rust 测试、Clippy、原生渲染和编译后的界面检查，然后验证签名、架构及版本。剪贴板测试使用新建的私有测试板，不读写系统通用剪贴板。成功后只保留最新的 `output/local/CopyRail.app`，退出时清理本轮临时构建与测试文件。该应用使用正式版的数据目录，打开前请先退出其他副本。
+
+要直接更新 `/Applications/CopyRail.app`，请先退出 CopyRail，再运行 `node scripts/update-local.mjs --setup --install`。脚本会检查源码是否在构建期间变化，安装后再次校验，失败时尝试恢复原版本。脚本不会自动启动应用。
 
 ## 本地数据与隐私
 
@@ -93,7 +102,7 @@ MVP 请保留 `--no-default-features`，以排除实验性的 CloudKit 传输。
 
 ```sh
 ./scripts/check.sh
-node --test scripts/maintain-artifacts.test.mjs scripts/check-local-qa-preparation.test.mjs scripts/check-native-tab-trace.test.mjs
+node --test scripts/*.test.mjs
 ```
 
 检查包括格式、Rust 测试、严格的主机与 WASM Clippy，以及前端构建。脚本测试需要 Node.js 22 或更高版本。编译后界面检查使用独立的无头 Chrome 配置和合成 IPC，需要在 macOS 默认位置安装 Google Chrome。
@@ -116,7 +125,7 @@ cargo run -p pasters-desktop --no-default-features --locked -- --native-ui-test
 
 此调试模式拒绝真实采集、写入系统剪贴板以及云端和账户操作。浏览器测试不能替代原生验收。内置 PDF 阅读器另有[测试样本与验证说明](apps/desktop/src-tauri/fixtures/README.md)。
 
-本地交付总共保留三个版本，包含当前版本。清理前先预览，再删除旧交付组和可重新生成的构建产物；保留源码、测试样本、用户数据和验收证据。
+手动打包的发行版总共保留三个版本，包含当前版本。清理前先预览，再删除旧交付组和可重新生成的构建产物；保留源码、测试样本、用户数据和验收证据。
 
 ## 项目结构
 
@@ -141,4 +150,4 @@ Copyright 2026 CopyRail contributors。除另有说明外，项目自有代码�
 
 GitHub Release 说明统一先放完整 **English**，再放 **简体中文**，使用对应语言标题分段。两段的版本事实、安装要求和限制应一致。发布或编辑后，从 GitHub 重新读取正文核实顺序；仅修改发布说明不重建安装包或改动 tag。
 
-在 Apple Silicon Mac 安装 Cargo Tauri 和 Python 3.11+ 后，先运行 `./scripts/check.sh`，再运行 `./scripts/build-release.sh`。检查优化构建的前端后，运行 `python3 scripts/package-release.py`，即可在 `output/CopyRail-1.0.0/downloads/` 生成 DMG、ZIP 和校验文件。打包脚本不会安装或发布应用；公共构建关闭实验性 CloudKit，且不申请 iCloud 权限。
+在 Apple Silicon Mac 安装 Cargo Tauri 和 Python 3.11+ 后，先运行 `./scripts/check.sh`，再运行 `./scripts/build-release.sh`。检查优化构建的前端后，运行 `python3 scripts/package-release.py`，即可在 `output/CopyRail-<version>/downloads/` 生成 DMG、ZIP 和校验文件。打包脚本不会安装或发布应用；公共构建关闭实验性 CloudKit，且不申请 iCloud 权限。

@@ -10,7 +10,10 @@ use core_graphics::{
     event::{CGEvent, CGEventFlags, KeyCode},
     event_source::{CGEventSource, CGEventSourceStateID},
 };
-use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    rc::{Retained, autoreleasepool},
+    runtime::ProtocolObject,
+};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSPasteboard, NSPasteboardItem,
     NSPasteboardWriting, NSRunningApplication, NSWorkspace,
@@ -243,9 +246,12 @@ impl MacClipboardWriter {
                 ..Default::default()
             },
         )?;
+        let mut markers = Vec::with_capacity(plan.len());
         let mut native_items = Vec::with_capacity(plan.len());
         for representations in plan {
-            let item = prepare_native_item(representations)?;
+            let marker = NSString::from_str(&uuid::Uuid::new_v4().to_string());
+            let item = prepare_native_item(representations, &marker)?;
+            markers.push(marker);
             native_items.push(ProtocolObject::from_retained(item));
         }
 
@@ -261,8 +267,37 @@ impl MacClipboardWriter {
                 uti: "multiple pasteboard items".into(),
             });
         }
-        Ok(pasteboard.changeCount() as i64)
+        verified_write_count(
+            &markers,
+            || pasteboard.changeCount() as i64,
+            || pasteboard.pasteboardItems(),
+        )
     }
+}
+
+// Another app may already own the board by the first changeCount read.
+// Check only our fresh, ordered markers and never restore over a newer copy.
+fn verified_write_count(
+    markers: &[Retained<NSString>],
+    change_count: impl Fn() -> i64,
+    read_items: impl FnOnce() -> Option<Retained<NSArray<NSPasteboardItem>>>,
+) -> Result<i64, ClipboardError> {
+    let count = change_count();
+    let items = read_items().ok_or(ClipboardError::WriteUnconfirmed)?;
+    let marker_type = NSString::from_str(INTERNAL_PASTEBOARD_TYPE);
+    if items.len() != markers.len()
+        || markers.iter().enumerate().any(|(index, marker)| {
+            items
+                .objectAtIndex(index)
+                .stringForType(&marker_type)
+                .as_ref()
+                != Some(marker)
+        })
+        || change_count() != count
+    {
+        return Err(ClipboardError::WriteUnconfirmed);
+    }
+    Ok(count)
 }
 
 pub struct MacClipboardReader {
@@ -273,12 +308,14 @@ pub struct MacClipboardReader {
 impl MacClipboardReader {
     #[must_use]
     pub fn new(capture_existing: bool) -> Self {
-        let pasteboard = NSPasteboard::generalPasteboard();
-        let change_count = pasteboard.changeCount();
-        Self {
-            pasteboard,
-            cursor: ReadCursor::new(change_count as i64, capture_existing),
-        }
+        autoreleasepool(|_| {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            let change_count = pasteboard.changeCount();
+            Self {
+                pasteboard,
+                cursor: ReadCursor::new(change_count as i64, capture_existing),
+            }
+        })
     }
 
     fn poll_inner(
@@ -339,8 +376,10 @@ impl PasteboardAccess for NativePasteboardAccess<'_> {
 
 impl ClipboardSource for MacClipboardReader {
     fn discard_current(&mut self) -> Result<(), ClipboardError> {
-        self.cursor
-            .discard_current(&NativePasteboardAccess(&self.pasteboard));
+        autoreleasepool(|_| {
+            self.cursor
+                .discard_current(&NativePasteboardAccess(&self.pasteboard));
+        });
         Ok(())
     }
 
@@ -350,7 +389,9 @@ impl ClipboardSource for MacClipboardReader {
         limits: CaptureLimits,
         device: &DeviceMetadata,
     ) -> Result<ClipboardPoll, ClipboardError> {
-        self.poll_inner(policy, limits, device)
+        // The long-lived capture worker has no AppKit event loop to drain
+        // temporary objects. Only owned Rust payloads leave each poll.
+        autoreleasepool(|_| self.poll_inner(policy, limits, device))
     }
 }
 
@@ -358,6 +399,7 @@ impl ClipboardSource for MacClipboardReader {
 // general pasteboard and cannot overwrite the user's current clipboard.
 fn prepare_native_item(
     representations: Vec<NativeRepresentation<'_>>,
+    marker: &NSString,
 ) -> Result<Retained<NSPasteboardItem>, ClipboardError> {
     let item = NSPasteboardItem::new();
     for representation in representations {
@@ -369,7 +411,11 @@ fn prepare_native_item(
             });
         }
     }
-    write_item_string(&item, INTERNAL_PASTEBOARD_TYPE, "1")?;
+    if !item.setString_forType(marker, &NSString::from_str(INTERNAL_PASTEBOARD_TYPE)) {
+        return Err(ClipboardError::WriteFailed {
+            uti: INTERNAL_PASTEBOARD_TYPE.into(),
+        });
+    }
     Ok(item)
 }
 
@@ -388,20 +434,6 @@ fn frontmost_application() -> SourceApplication {
         })
 }
 
-fn write_item_string(
-    item: &NSPasteboardItem,
-    uti: &str,
-    value: &str,
-) -> Result<(), ClipboardError> {
-    let native_type = NSString::from_str(uti);
-    let value = NSString::from_str(value);
-    if item.setString_forType(&value, &native_type) {
-        Ok(())
-    } else {
-        Err(ClipboardError::WriteFailed { uti: uti.into() })
-    }
-}
-
 #[cfg(test)]
 mod private_pasteboard_tests;
 
@@ -409,6 +441,57 @@ mod private_pasteboard_tests;
 mod write_tests {
     use super::*;
     use paste_domain::RepresentationKind;
+
+    #[test]
+    fn only_a_complete_batch_from_this_write_can_start_a_paste() {
+        let markers = [
+            NSString::from_str("current A"),
+            NSString::from_str("current B"),
+        ];
+        let a = || prepare_native_item(vec![], &markers[0]).expect("first marker");
+        let b = || prepare_native_item(vec![], &markers[1]).expect("second marker");
+        let old = prepare_native_item(vec![], &NSString::from_str("previous")).expect("old marker");
+        let verify = |items: &[Retained<NSPasteboardItem>]| {
+            verified_write_count(
+                &markers,
+                || 42,
+                || Some(NSArray::from_retained_slice(items)),
+            )
+        };
+        assert_eq!(verify(&[a(), b()]), Ok(42));
+        // A replacement before our first count read looks perfectly stable.
+        for items in [
+            vec![NSPasteboardItem::new(), NSPasteboardItem::new()],
+            vec![old.clone(), old],
+            vec![a(), NSPasteboardItem::new()],
+            vec![b(), a()],
+            vec![a(), a()],
+            vec![a()],
+        ] {
+            assert_eq!(verify(&items), Err(ClipboardError::WriteUnconfirmed));
+        }
+        assert_eq!(
+            verified_write_count(&markers, || 42, || None),
+            Err(ClipboardError::WriteUnconfirmed)
+        );
+    }
+
+    #[test]
+    fn replacement_during_verification_invalidates_even_a_matching_snapshot() {
+        let marker = NSString::from_str("current");
+        let item = prepare_native_item(vec![], &marker).expect("current marker");
+        let count = std::cell::Cell::new(42);
+        let result = verified_write_count(
+            &[marker],
+            || count.get(),
+            || {
+                let snapshot = NSArray::from_retained_slice(&[item]);
+                count.set(43);
+                Some(snapshot)
+            },
+        );
+        assert_eq!(result, Err(ClipboardError::WriteUnconfirmed));
+    }
 
     #[test]
     fn detached_native_items_preserve_raw_data_and_separate_batch_boundaries() {
@@ -456,9 +539,10 @@ mod write_tests {
             CaptureLimits::default(),
         )
         .expect("valid plan");
+        let marker = NSString::from_str("this write");
         let native = plan
             .into_iter()
-            .map(prepare_native_item)
+            .map(|representations| prepare_native_item(representations, &marker))
             .collect::<Result<Vec<_>, _>>()
             .expect("detached objects");
         assert_eq!(native.len(), 2);
@@ -476,7 +560,7 @@ mod write_tests {
                 item.stringForType(&NSString::from_str(INTERNAL_PASTEBOARD_TYPE))
                     .expect("internal marker")
                     .to_string(),
-                "1"
+                "this write"
             );
         }
         let plain = plan_write(
@@ -487,7 +571,7 @@ mod write_tests {
         .expect("decoded plain plan")
         .pop()
         .expect("one item");
-        let plain = prepare_native_item(plain).expect("plain native object");
+        let plain = prepare_native_item(plain, &marker).expect("plain native object");
         assert_eq!(
             plain
                 .stringForType(&NSString::from_str("public.utf8-plain-text"))

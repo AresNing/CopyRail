@@ -235,6 +235,47 @@ fn native_private_roundtrip_preserves_raw_multi_item_data_and_self_filtering() {
 
 #[test]
 #[ignore = "requires macOS pasteboard server; only fresh private synthetic pasteboards"]
+fn native_private_write_rejects_replacements_without_overwriting_them() {
+    let board = PrivatePasteboard::new();
+    let payload = vec![vec![typed("public.utf8-plain-text", b"A".as_slice())]];
+    let first = board.write(&payload, ClipboardWriteMode::Original);
+    let marker = board
+        .0
+        .pasteboardItems()
+        .expect("first write")
+        .objectAtIndex(0)
+        .stringForType(&NSString::from_str(INTERNAL_PASTEBOARD_TYPE))
+        .expect("first marker");
+    let verify_first = || {
+        verified_write_count(
+            std::slice::from_ref(&marker),
+            || board.0.changeCount() as i64,
+            || board.0.pasteboardItems(),
+        )
+    };
+    assert_eq!(verify_first(), Ok(first));
+    board.write(&payload, ClipboardWriteMode::Original);
+    assert_eq!(verify_first(), Err(ClipboardError::WriteUnconfirmed));
+
+    board.publish(&[vec![typed("public.utf8-plain-text", b"B".as_slice())]]);
+    let replacement = board.0.changeCount();
+    assert_eq!(verify_first(), Err(ClipboardError::WriteUnconfirmed));
+    assert_eq!(board.0.changeCount(), replacement);
+    assert_eq!(
+        board
+            .0
+            .pasteboardItems()
+            .expect("replacement")
+            .objectAtIndex(0)
+            .dataForType(&NSString::from_str("public.utf8-plain-text"))
+            .expect("external data")
+            .to_vec(),
+        b"B"
+    );
+}
+
+#[test]
+#[ignore = "requires macOS pasteboard server; only fresh private synthetic pasteboards"]
 fn native_private_invalid_batch_preserves_destination_and_plain_text_decodes() {
     let board = PrivatePasteboard::new();
     let originals = samples();

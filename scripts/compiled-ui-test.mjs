@@ -74,6 +74,7 @@ export async function withCompiledUiTest(run) {
       return path;
     };
     await page('Page.enable');
+    await page('Page.bringToFront');
     await run({ page, evaluate, waitFor, fixture, screenshot, browser: browserVersion.product, artifacts });
   } finally {
     if (socket?.readyState === WebSocket.OPEN) await send('Browser.close').catch(() => {});

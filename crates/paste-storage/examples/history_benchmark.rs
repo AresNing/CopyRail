@@ -207,6 +207,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         "searchApi":"SqliteStore::search_items (timeline and MCP)",
         "migrationBlake3":blake3::hash(include_bytes!("../migrations/0019_search_documents.sql")).to_hex().to_string(),
         "dataset":directory, "sourceBlake3":blake3::hash(include_bytes!("../src/lib.rs")).to_hex().to_string(),
+        "historyBlake3":blake3::hash(concat!(
+            include_str!("../src/history.rs"),
+            include_str!("../src/history/recent_window.sql"),
+            include_str!("../src/history/recent_matches.sql"),
+        ).as_bytes()).to_hex().to_string(),
         "fixture":metadata, "cases":cases,
     });
     let report_path = directory.join(format!("report-{elapsed_stamp}.json"));

@@ -149,19 +149,27 @@ impl DragLayout {
             })
     }
 
-    pub fn hit(&self, x: f64, y: f64, width: f64, height: f64) -> Option<&DragTab> {
+    fn valid_point(&self, x: f64, y: f64, width: f64, height: f64) -> bool {
         // A resized window must not display a stale target; coordinates are
         // logical view points on both sides, with no extra Retina conversion.
-        if !self.valid()
-            || ![x, y, width, height].into_iter().all(f64::is_finite)
-            || (width - self.width).abs() > 0.5
-            || (height - self.height).abs() > 0.5
-        {
-            return None;
-        }
+        [x, y, width, height].into_iter().all(f64::is_finite)
+            && (width - self.width).abs() <= 0.5
+            && (height - self.height).abs() <= 0.5
+            && self.valid()
+    }
+
+    fn tab_at(&self, x: f64, y: f64) -> Option<&DragTab> {
         self.tabs
             .iter()
             .find(|t| x >= t.x && x < t.x + t.width && y >= t.y && y < t.y + t.height)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn hit(&self, x: f64, y: f64, width: f64, height: f64) -> Option<&DragTab> {
+        if !self.valid_point(x, y, width, height) {
+            return None;
+        }
+        self.tab_at(x, y)
     }
 
     pub fn target(
@@ -172,14 +180,10 @@ impl DragLayout {
         height: f64,
         dragged: &[ClipId],
     ) -> Option<TargetHit> {
-        if !self.valid()
-            || ![x, y, width, height].into_iter().all(f64::is_finite)
-            || (width - self.width).abs() > 0.5
-            || (height - self.height).abs() > 0.5
-        {
+        if !self.valid_point(x, y, width, height) {
             return None;
         }
-        if let Some(tab) = self.hit(x, y, width, height) {
+        if let Some(tab) = self.tab_at(x, y) {
             return Some(TargetHit {
                 placement: DropTarget {
                     pinboard_id: tab.id,

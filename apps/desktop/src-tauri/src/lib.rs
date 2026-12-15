@@ -106,6 +106,7 @@ fn application_context() -> tauri::Context<tauri::Wry> {
 pub fn run_native_ui_test() -> Result<(), String> {
     let profile = Arc::new(native_test::NativeTestProfile::create()?);
     eprintln!("Native UI test profile: {}", profile.root().display());
+    eprintln!("Native UI test layout: compact=false pdf=false");
     run_with_profile(Some(profile));
     Ok(())
 }
@@ -189,12 +190,14 @@ fn run_with_profile(native_test: Option<Arc<native_test::NativeTestProfile>>) {
                 return true;
             }
             let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
-                commands::list_history,
-                commands::search_history,
-                commands::list_search_facets,
+                commands::history::history_revision,
+                commands::history::list_history,
+                commands::history::search_history,
+                commands::history::list_search_facets,
                 commands::get_source_icons,
-                commands::history_position,
-                commands::list_pinboards,
+                commands::history::history_position,
+                commands::history::list_pinboards,
+                commands::history::list_pinboard_tabs,
                 commands::create_pinboard,
                 commands::update_pinboard,
                 commands::reorder_pinboards,
@@ -251,7 +254,7 @@ fn run_with_profile(native_test: Option<Arc<native_test::NativeTestProfile>>) {
                 commands::get_desktop_preferences,
                 commands::set_background_transparency,
                 commands::set_opening_position,
-                commands::get_rail_opening,
+                commands::history::get_rail_opening,
                 commands::save_rail_position,
                 commands::set_language,
                 commands::get_language_settings,

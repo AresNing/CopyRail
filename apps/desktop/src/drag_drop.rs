@@ -33,31 +33,43 @@ struct EventEnvelope<T> {
 /// Own both the JS callback and its unlisten function until the app unmounts.
 /// A registration finishing after unmount is immediately unregistered too.
 pub fn subscribe(name: &'static str, callback: Callback<JsValue>, on_error: Callback<String>) {
-    let handler = Closure::<dyn FnMut(JsValue)>::new(move |value| callback.run(value));
-    let listener = StoredValue::new_local((handler, None::<js_sys::Function>));
+    let listener = StoredValue::new_local(None::<(Closure<dyn FnMut(JsValue)>, js_sys::Function)>);
     on_cleanup(move || {
-        let _ = listener.try_update_value(|(_, unlisten)| {
-            if let Some(unlisten) = unlisten.take() {
+        let _ = listener.try_update_value(|registration| {
+            if let Some((_handler, unlisten)) = registration.take() {
                 let _ = unlisten.call0(&JsValue::NULL);
             }
         });
     });
     spawn_local(async move {
-        let pending =
-            listener.with_value(|(handler, _)| listen_js(name, handler.as_ref().unchecked_ref()));
+        // The view may disappear before the task starts, or before Tauri
+        // returns its unsubscribe function. Keep the callback alive across
+        // that await, but never dispatch into a disposed view.
+        if listener.is_disposed() {
+            return;
+        }
+        let handler = Closure::<dyn FnMut(JsValue)>::new(move |value| {
+            if !listener.is_disposed() {
+                callback.run(value);
+            }
+        });
+        let pending = listen_js(name, handler.as_ref().unchecked_ref());
         match JsFuture::from(pending)
             .await
             .and_then(|value| value.dyn_into::<js_sys::Function>())
         {
             Ok(unlisten) => {
                 if listener
-                    .try_update_value(|(_, current)| *current = Some(unlisten.clone()))
+                    .try_update_value(|current| *current = Some((handler, unlisten.clone())))
                     .is_none()
                 {
                     let _ = unlisten.call0(&JsValue::NULL);
                 }
             }
-            Err(_) => on_error.run(format!("无法连接界面事件 {name}，请重新打开窗口。")),
+            Err(_) if !listener.is_disposed() => {
+                on_error.run(format!("无法连接界面事件 {name}，请重新打开窗口。"));
+            }
+            Err(_) => {}
         }
     });
 }
@@ -81,6 +93,39 @@ pub fn decode_end(value: JsValue) -> Option<DragEnded> {
         .map(|e| e.payload)
 }
 
+/// Both rails are single, left-to-right flex rows. Skip the offscreen
+/// prefix by probing its right edges, then measure only the visible run.
+/// Each event gets a fresh snapshot, including after scroll or resize.
+fn visible_row(
+    nodes: web_sys::NodeList,
+    left: f64,
+    right: f64,
+) -> impl Iterator<Item = (web_sys::Element, web_sys::DomRect)> {
+    let count = nodes.length();
+    let measure = move |index| {
+        let element = nodes.item(index)?.dyn_into::<web_sys::Element>().ok()?;
+        let rect = element.get_bounding_client_rect();
+        Some((element, rect))
+    };
+    let (mut start, mut end) = (0, count);
+    // Avoid probing small rows more than once.
+    while end - start > 8 {
+        let mid = start + (end - start) / 2;
+        let Some((_, rect)) = measure(mid) else {
+            break;
+        };
+        if rect.right() <= left {
+            start = mid + 1;
+        } else {
+            end = mid;
+        }
+    }
+    (start..count)
+        .filter_map(measure)
+        .take_while(move |(_, rect)| rect.left() < right)
+        .filter(move |(_, rect)| rect.right() > left)
+}
+
 pub fn feedback_layout() -> crate::drag_feedback::DragLayout {
     let document = leptos::prelude::document();
     let window = leptos::prelude::window();
@@ -102,20 +147,15 @@ pub fn feedback_layout() -> crate::drag_feedback::DragLayout {
         return layout;
     };
     let bounds = nav.get_bounding_client_rect();
-    let Ok(nodes) = document.query_selector_all("[data-drop-board]") else {
+    let Ok(nodes) = nav.query_selector_all("[data-drop-board]") else {
         return layout;
     };
-    for i in 0..nodes.length() {
+    let left_edge = bounds.left().max(0.0);
+    let right_edge = bounds.right().min(layout.width);
+    for (el, r) in visible_row(nodes, left_edge, right_edge) {
         if layout.tabs.len() == 64 {
             break;
         }
-        let Some(el) = nodes
-            .item(i)
-            .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
-        else {
-            continue;
-        };
-        let r = el.get_bounding_client_rect();
         let Some(html) = el.dyn_ref::<web_sys::HtmlElement>() else {
             continue;
         };
@@ -127,9 +167,9 @@ pub fn feedback_layout() -> crate::drag_feedback::DragLayout {
         let raw_height = f64::from(html.offset_height());
         let left = stable(r.x() + (r.width() - raw_width) / 2.0);
         let top = stable(r.y() + (r.height() - raw_height) / 2.0);
-        let x = left.max(bounds.left()).max(0.0);
+        let x = left.max(left_edge);
         let y = top.max(bounds.top()).max(0.0);
-        let width = (left + raw_width).min(bounds.right()).min(layout.width) - x;
+        let width = (left + raw_width).min(right_edge) - x;
         let height = (top + raw_height).min(bounds.bottom()).min(layout.height) - y;
         if width < 4.0 || height < 4.0 {
             continue;
@@ -141,7 +181,7 @@ pub fn feedback_layout() -> crate::drag_feedback::DragLayout {
         else {
             continue;
         };
-        if hit.get_attribute("data-drop-board") != el.get_attribute("data-drop-board") {
+        if hit != el {
             continue;
         }
         if let Some(id) = el
@@ -168,7 +208,14 @@ fn timeline_layout(width: f64, height: f64) -> Option<crate::drag_feedback::Drag
         .query_selector(".timeline[data-drop-pinboard]")
         .ok()??;
     let pinboard_id = timeline.get_attribute("data-drop-pinboard")?.parse().ok()?;
-    let r = timeline.get_bounding_client_rect();
+    // The scroll container clips cards inside the timeline's padding. Using
+    // the outer bounds would expose hidden anchors and accept drops in that
+    // padding. An empty board has no track and still accepts an append.
+    let viewport = timeline
+        .query_selector(".card-track")
+        .ok()?
+        .unwrap_or(timeline);
+    let r = viewport.get_bounding_client_rect();
     let bounds = DragRect {
         x: r.left().max(0.0),
         y: r.top().max(0.0),
@@ -182,19 +229,9 @@ fn timeline_layout(width: f64, height: f64) -> Option<crate::drag_feedback::Drag
         )?
         .closest(".timeline")
         .ok()??;
-    let nodes = timeline.query_selector_all("[data-drop-clip]").ok()?;
+    let nodes = viewport.query_selector_all("[data-drop-clip]").ok()?;
     let mut cards = Vec::new();
-    for i in 0..nodes.length() {
-        let Some(el) = nodes
-            .item(i)
-            .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
-        else {
-            continue;
-        };
-        let r = el.get_bounding_client_rect();
-        if r.right() <= bounds.x || r.left() >= bounds.x + bounds.width {
-            continue;
-        }
+    for (el, r) in visible_row(nodes, bounds.x, bounds.x + bounds.width) {
         let Some(id) = el
             .get_attribute("data-drop-clip")
             .and_then(|s| s.parse().ok())
@@ -221,14 +258,8 @@ fn timeline_layout(width: f64, height: f64) -> Option<crate::drag_feedback::Drag
     })
 }
 
-pub fn tab_at_point(x: f64, y: f64) -> Option<PinboardId> {
-    let layout = feedback_layout();
-    layout
-        .hit(x, y, layout.width, layout.height)
-        .map(|tab| tab.id)
-}
-
 pub fn hit_test(
+    layout: &crate::drag_feedback::DragLayout,
     x: f64,
     y: f64,
     active_board: Option<PinboardId>,
@@ -241,18 +272,13 @@ pub fn hit_test(
     let document = leptos::prelude::document();
     let element = document.element_from_point(x as f32, y as f32)?;
     element.closest("[data-drop-board], .timeline").ok()??;
-    let mut layout = feedback_layout();
-    if !allow_reorder
-        || layout
-            .timeline
-            .as_ref()
-            .is_some_and(|t| Some(t.pinboard_id) != active_board)
-    {
-        layout.timeline = None;
+    let hit = layout.target(x, y, layout.width, layout.height, dragged)?;
+    match hit.visual {
+        crate::drag_feedback::TargetVisual::Tab => Some(hit.placement),
+        crate::drag_feedback::TargetVisual::Insertion { .. } => (allow_reorder
+            && Some(hit.placement.pinboard_id) == active_board)
+            .then_some(hit.placement),
     }
-    layout
-        .target(x, y, layout.width, layout.height, dragged)
-        .map(|hit| hit.placement)
 }
 
 pub fn scroll_at_edge(x: f64, y: f64) {

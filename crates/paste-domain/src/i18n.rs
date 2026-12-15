@@ -223,6 +223,8 @@ pub fn translate(language: Language, source: &str) -> &str {
         "正在恢复…" => "Resuming…",
         "正在应用设置…" => "Applying settings…",
         "采集已暂停" => "Capture paused",
+        "隐藏 CopyRail" => "Hide CopyRail",
+        "隐藏 CopyRail（⇧⌘V）" => "Hide CopyRail (⇧⌘V)",
         "采集与隐私设置" => "Capture and privacy settings",
         "新建 Pinboard" => "New pinboard",
         "编辑当前 Pinboard" => "Edit current pinboard",

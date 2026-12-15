@@ -487,3 +487,102 @@ fn items_path_equals_ranked_path_with_filters_ties_recopy_and_deep_pages() {
         }
     }
 }
+
+#[test]
+fn recent_probe_preserves_recopies_sparse_matches_boundary_ties_and_positions() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let base = Utc::now() - Duration::days(2);
+    let captures = (0..2_400)
+        .map(|i| {
+            let tag = match i {
+                0..=100 => "ancient",
+                320..=399 => "boundary",
+                _ => "ordinary",
+            };
+            let mut item = capture(&format!("needle 项目 {tag} {i}"), 0);
+            // The 2,048th newest row shares its timestamp with rows on
+            // both sides of the window. Only the UUID defines their order.
+            let seconds = if tag == "boundary" { 350 } else { i };
+            item.captured_at = base + Duration::seconds(seconds);
+            item.source.bundle_identifier = format!("io.synthetic.{}", i % 8);
+            item
+        })
+        .collect::<Vec<_>>();
+    let items = store.insert_captures(&captures).expect("capture batch");
+    let mut recopy = captures[0].clone();
+    recopy.captured_at = Utc::now();
+    let first = store.insert_capture(&recopy).expect("recopy");
+    assert_eq!(first.id, items[0].id);
+    let page = SearchPage::new(200, 0);
+    let mut filtered = query("needle 项目");
+    filtered
+        .filters
+        .source_bundle_ids
+        .push("io.synthetic.0".into());
+    for q in [
+        query("needle"),
+        query("ancient"),
+        query("boundary"),
+        query("absent"),
+        filtered,
+    ] {
+        let expected = store
+            .search(&q, page)
+            .expect("full match set")
+            .into_iter()
+            .map(|hit| hit.item)
+            .collect::<Vec<_>>();
+        assert_eq!(store.search_items(&q, page).expect("timeline"), expected);
+    }
+    let history = store.list_history(page).expect("history");
+    assert_eq!(history[0], first);
+    assert_eq!(
+        history,
+        store.search_items(&query("needle"), page).expect("all")
+    );
+    let tied = store
+        .list_history(SearchPage::new(80, 2_001))
+        .expect("ties");
+    assert_eq!(tied.len(), 80);
+    assert!(tied.windows(2).all(|pair| pair[0].id > pair[1].id));
+    for (index, item) in tied.iter().enumerate() {
+        assert_eq!(
+            store.history_position(item.id).expect("position"),
+            2_001 + index as u32
+        );
+    }
+    store.delete_clip(first.id, Utc::now()).expect("delete");
+    assert!(matches!(
+        store.history_position(first.id),
+        Err(paste_storage::StorageError::NotFound)
+    ));
+    assert_eq!(store.history_position(history[1].id).expect("promoted"), 0);
+}
+
+#[test]
+fn newest_first_import_finds_matches_past_the_recent_document_range() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let newest = Utc::now();
+    let captures = (0..2_300)
+        .map(|i| {
+            // Document 2048 sits on the excluded timestamp boundary. All
+            // subsequent matches are older and have IDs above the probe.
+            let tag = if i >= 2_047 { "archive" } else { "recent" };
+            let mut item = capture(&format!("needle {tag} {i}"), 0);
+            item.captured_at = newest - Duration::seconds(i);
+            item
+        })
+        .collect::<Vec<_>>();
+    let items = store
+        .insert_captures(&captures)
+        .expect("newest-first batch");
+    let page = SearchPage::new(200, 0);
+    assert_eq!(
+        store.search_items(&query("needle"), page).expect("recent"),
+        items[..200]
+    );
+    assert_eq!(
+        store.search_items(&query("archive"), page).expect("older"),
+        items[2_047..2_247]
+    );
+}

@@ -69,13 +69,22 @@ git clone https://github.com/AresNing/CopyRail.git
 cd CopyRail
 rustup target add wasm32-unknown-unknown
 cargo install trunk --version 0.21.14 --locked
-cd apps/desktop
-../../scripts/trunk.sh build --config Trunk.toml
-cd ../..
-cargo run -p pasters-desktop --no-default-features --locked
+./scripts/dev.sh
 ```
 
-Keep `--no-default-features` for version 1.0: it excludes the experimental CloudKit transport. The legacy `scripts/dev.sh` enables default features and is not the recommended entry point.
+The development script embeds the freshly built frontend in the debug app and disables experimental CloudKit transport. It needs no running Trunk server. Use `./scripts/dev.sh --native-ui-test` for native window checks with synthetic data.
+
+### Local updates and acceptance
+
+On Apple Silicon with Node.js 22+ and Google Chrome, run the following from the repository root. The first run with `--setup` downloads the WASM target and installs missing Trunk and Tauri CLI tools.
+
+```sh
+node scripts/update-local.mjs --setup
+```
+
+Run the updater from a logged-in macOS desktop session. It builds a temporary snapshot of the working tree and runs script and Rust tests, Clippy, native rendering and compiled UI checks. Clipboard tests use fresh private pasteboards and leave the system clipboard alone. The updater verifies signing, architecture and version, keeps the latest `output/local/CopyRail.app` and cleans up its temporary files on exit. This app uses the regular data directory. Quit other copies before opening it.
+
+To replace `/Applications/CopyRail.app` directly, quit CopyRail and run `node scripts/update-local.mjs --setup --install`. The script checks for source changes during the build, verifies the installed application and attempts rollback on failure. It leaves the app closed.
 
 ## Local data and privacy
 
@@ -90,7 +99,7 @@ Read [SECURITY.md](SECURITY.md) for the security model and reporting process. Co
 
 ```sh
 ./scripts/check.sh
-node --test scripts/maintain-artifacts.test.mjs scripts/check-local-qa-preparation.test.mjs scripts/check-native-tab-trace.test.mjs
+node --test scripts/*.test.mjs
 ```
 
 The checks cover formatting, Rust tests, strict host/WASM Clippy and the frontend build. Script tests require Node.js 22 or newer. Compiled-UI checks use an isolated headless Chrome profile and synthetic IPC; they require Google Chrome in its standard macOS location.
@@ -113,7 +122,7 @@ cargo run -p pasters-desktop --no-default-features --locked -- --native-ui-test
 
 This debug-only mode refuses real capture, clipboard writes, cloud and account operations. Browser tests do not replace native acceptance. The embedded PDF viewer has its own [fixture and validation notes](apps/desktop/src-tauri/fixtures/README.md).
 
-Local delivery maintenance keeps three versions in total, including the current version. Cleanup previews changes before removing old delivery groups or rebuildable outputs; it preserves source, fixtures, user data and verification evidence.
+Manual release packaging maintenance keeps three versions in total, including the current version. Cleanup previews changes before removing old delivery groups or rebuildable outputs; it preserves source, fixtures, user data and verification evidence.
 
 ## Project layout
 
@@ -142,4 +151,4 @@ The English landing page lives in `site/`. Run `node scripts/build-site.mjs` to 
 
 For every GitHub Release, put the full **English** notes first and **简体中文** notes second, under explicit language headings. Keep version facts, installation requirements and limitations consistent across both sections. After publishing or editing, read the release back from GitHub to verify the order. Editing release notes alone does not rebuild binaries or change tags.
 
-On an Apple Silicon Mac with Cargo Tauri and Python 3.11+ installed, run `./scripts/check.sh`, then `./scripts/build-release.sh`. Check the optimized frontend, then run `python3 scripts/package-release.py`. The packager validates the version, architecture and build flags, signs locally, and creates DMG, ZIP and checksums under `output/CopyRail-1.0.0/downloads/`. It does not install or publish. Public builds disable experimental CloudKit and do not request iCloud entitlements.
+On an Apple Silicon Mac with Cargo Tauri and Python 3.11+ installed, run `./scripts/check.sh`, then `./scripts/build-release.sh`. Check the optimized frontend, then run `python3 scripts/package-release.py`. The packager validates the version, architecture and build flags, signs locally, and creates DMG, ZIP and checksums under `output/CopyRail-<version>/downloads/`. It does not install or publish. Public builds disable experimental CloudKit and do not request iCloud entitlements.

@@ -119,7 +119,7 @@ impl<S: ClipboardSource> CaptureCoordinator<S> {
 
     pub fn resume(&mut self) -> Result<(), CoreError> {
         if self.pause.is_paused() {
-            // A copy may have arrived after the last paused poll. Establish a
+            // We don't poll the clipboard while paused. Establish a
             // content-free boundary before acknowledging resume. A failure
             // leaves the original pause (including its deadline) intact.
             self.source.discard_current()?;
@@ -208,10 +208,16 @@ impl<S: ClipboardSource> CaptureCoordinator<S> {
             checkpoint(self);
             return Err(error);
         }
-        let paused = self.pause.is_paused();
         if let Some(discarded) = self.discarded.take() {
             checkpoint(self);
             return Ok(discarded);
+        }
+        if self.pause.is_paused() {
+            // Do not request even the inventory of a paused generation. Resume
+            // advances the cursor without reading its contents, including when
+            // a resume control arrives at this checkpoint.
+            checkpoint(self);
+            return Ok(CaptureEvent::Unchanged);
         }
         if self.pending.is_some() {
             let interruption = checkpoint(self);
@@ -229,7 +235,6 @@ impl<S: ClipboardSource> CaptureCoordinator<S> {
             .source
             .poll(&self.privacy_policy, self.limits, &self.device);
         let interruption = checkpoint(self);
-        let paused = paused || self.pause.is_paused();
         match poll? {
             ClipboardPoll::Unchanged => Ok(CaptureEvent::Unchanged),
             ClipboardPoll::Ignored {
@@ -246,13 +251,14 @@ impl<S: ClipboardSource> CaptureCoordinator<S> {
                 if let Some(reason) = interruption {
                     return Ok(reason.discarded(change_count, items.len()));
                 }
-                if paused {
+                if self.pause.is_paused() {
                     return Ok(CaptureEvent::DiscardedWhilePaused {
                         change_count,
                         item_count: items.len(),
                     });
                 }
-                validate_snapshot(&items, self.limits)?;
+                // persist_pending validates the batch on every attempt,
+                // including this first one. A rejected batch is never kept.
                 self.pending = Some(PendingCapture {
                     change_count,
                     items,

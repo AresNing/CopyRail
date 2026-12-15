@@ -155,48 +155,73 @@ impl CaptureService {
             .spawn(move || {
                 let reader = source();
                 let mut coordinator = CaptureCoordinator::new(reader, store, device);
-                let mut retry = CaptureRetry::default();
+                let mut schedule = CaptureSchedule::default();
                 if let Err(error) = coordinator.set_preferences(preferences) {
                     update_status(&thread_status, |value| {
                         value.last_error = Some(error.to_string());
                     });
                 }
+                let mut first = None;
                 loop {
                     let mut stop = false;
-                    process_controls(&receiver, &mut coordinator, &thread_status, &mut stop);
-                    if stop {
-                        break;
-                    }
-
-                    if !retry.ready(Instant::now(), coordinator.pending_item_count() > 0) {
-                        // Continue checking pause/privacy/stop controls on the
-                        // normal cadence while storage retries back off.
-                        thread::sleep(StdDuration::from_millis(125));
-                        continue;
-                    }
-
-                    let result = coordinator.tick_with_checkpoint(Utc::now(), |coordinator| {
-                        process_controls(&receiver, coordinator, &thread_status, &mut stop)
-                    });
-                    retry.observe(
-                        Instant::now(),
-                        result.is_err() && coordinator.pending_item_count() > 0,
+                    // Keep the pre-poll batch small. The checkpoint below must
+                    // still see any queued pause or policy change before saving.
+                    process_controls(
+                        first.into_iter().chain(receiver.try_iter()).take(64),
+                        &mut coordinator,
+                        &thread_status,
+                        &mut stop,
                     );
-                    update_status(&thread_status, |value| {
-                        record_tick(
-                            value,
-                            &result,
-                            coordinator.pause_state(),
-                            coordinator.pending_item_count(),
-                        );
-                    });
-                    if let Ok(CaptureEvent::Stored { clip_ids, .. }) = result {
-                        stored(clip_ids);
-                    }
                     if stop {
                         break;
                     }
-                    thread::sleep(StdDuration::from_millis(125));
+
+                    if schedule.ready(Instant::now(), coordinator.pending_item_count() > 0) {
+                        let result = coordinator.tick_with_checkpoint(Utc::now(), |coordinator| {
+                            process_controls(
+                                receiver.try_iter(),
+                                coordinator,
+                                &thread_status,
+                                &mut stop,
+                            )
+                        });
+                        schedule.observe(
+                            Instant::now(),
+                            result.is_err() && coordinator.pending_item_count() > 0,
+                        );
+                        update_status(&thread_status, |value| {
+                            record_tick(
+                                value,
+                                &result,
+                                coordinator.pause_state(),
+                                coordinator.pending_item_count(),
+                            );
+                        });
+                        if let Ok(CaptureEvent::Stored { clip_ids, .. }) = result {
+                            stored(clip_ids);
+                        }
+                        if stop {
+                            break;
+                        }
+                    }
+
+                    // A control wakes even a parked or backing-off worker. Pass
+                    // it to the same bounded FIFO as controls queued mid-read.
+                    first = match schedule.wait_duration(
+                        coordinator.pause_state(),
+                        Instant::now(),
+                        Utc::now(),
+                    ) {
+                        None => match receiver.recv() {
+                            Ok(message) => Some(message),
+                            Err(_) => break,
+                        },
+                        Some(delay) => match receiver.recv_timeout(delay) {
+                            Ok(message) => Some(message),
+                            Err(mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        },
+                    };
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -249,18 +274,17 @@ fn update_status(status: &Mutex<CaptureStatus>, update: impl FnOnce(&mut Capture
 }
 
 fn process_controls<S: ClipboardSource>(
-    receiver: &mpsc::Receiver<ControlMessage>,
+    messages: impl Iterator<Item = ControlMessage>,
     coordinator: &mut CaptureCoordinator<S>,
     status: &Mutex<CaptureStatus>,
     stopped: &mut bool,
 ) -> Option<CaptureInterruption> {
     let mut interruption = None;
-    // Bound work in case menu/IPC requests are continuously queued. Unhandled
-    // requests remain visibly pending; they are never acknowledged early.
-    for _ in 0..64 {
-        let Ok(message) = receiver.try_recv() else {
-            break;
-        };
+    // Capture the end of the queue with the first acknowledgement. This
+    // bounds work under continuous input without letting a long queue hide
+    // an interruption that arrived during a blocked clipboard read.
+    let mut through = None;
+    for message in messages {
         let mut error = None;
         match message.control {
             CaptureControl::PauseFor(duration) => {
@@ -293,6 +317,7 @@ fn process_controls<S: ClipboardSource>(
             }
         }
         update_status(status, |value| {
+            through.get_or_insert(value.request_id);
             value.paused = coordinator.pause_state() != PauseState::Running;
             value.paused_until_ms = match coordinator.pause_state() {
                 PauseState::Until(until) => Some(until.timestamp_millis()),
@@ -306,7 +331,7 @@ fn process_controls<S: ClipboardSource>(
                 value.last_error = error;
             }
         });
-        if *stopped {
+        if *stopped || through == Some(message.id) {
             break;
         }
     }
@@ -314,12 +339,38 @@ fn process_controls<S: ClipboardSource>(
 }
 
 #[derive(Default)]
-struct CaptureRetry {
+struct CaptureSchedule {
     delay_ms: u64,
     next: Option<Instant>,
 }
 
-impl CaptureRetry {
+impl CaptureSchedule {
+    fn wait_duration(
+        &self,
+        pause: PauseState,
+        now: Instant,
+        wall: chrono::DateTime<Utc>,
+    ) -> Option<StdDuration> {
+        const POLL_INTERVAL: StdDuration = StdDuration::from_millis(125);
+        match pause {
+            PauseState::Indefinite => None,
+            // Recheck wall time after sleep or clock changes. A failed resume
+            // retains its past deadline and must not cause a busy retry loop.
+            PauseState::Until(until) => Some(if until > wall {
+                (until - wall)
+                    .to_std()
+                    .unwrap_or(POLL_INTERVAL)
+                    .min(StdDuration::from_secs(1))
+            } else {
+                POLL_INTERVAL
+            }),
+            PauseState::Running => Some(
+                self.next
+                    .map_or(POLL_INTERVAL, |next| next.saturating_duration_since(now)),
+            ),
+        }
+    }
+
     fn ready(&self, now: Instant, pending: bool) -> bool {
         !pending || self.next.is_none_or(|next| now >= next)
     }
@@ -485,12 +536,15 @@ mod tests {
 
     #[test]
     fn pause_does_not_claim_confirmation_while_source_is_blocked() {
-        let (service, _, release, _) = blocked_capture();
+        let (service, store, release, _) = blocked_capture();
         let response = service.pause(None).expect("request pause");
         release.send(()).expect("release read before assertions");
         assert!(!response.paused, "pause is not yet confirmed by the worker");
         assert_eq!(response.control_pending, Some(CaptureControlKind::Pause));
         wait_until(|| service.status().expect("status").paused);
+        drop(service);
+        // Stop must wake a parked worker and release its store.
+        wait_until(|| Arc::strong_count(&store) == 1);
     }
 
     #[test]
@@ -499,14 +553,58 @@ mod tests {
         let (service, store, release, reads) = blocked_capture();
         service.pause(None).expect("request pause");
         release.send(()).expect("finish synthetic read");
-        wait_until(|| reads.load(Ordering::SeqCst) >= 2);
+        wait_until(|| service.status().expect("discarded").last_change_count == Some(7));
         assert!(service.status().expect("status").paused);
+        // Confirm another control while parked. The worker must neither poll
+        // nor need a new copy to process it.
+        service.pause(Some(15)).expect("change pause deadline");
+        wait_until(|| {
+            service
+                .status()
+                .expect("timed pause")
+                .paused_until_ms
+                .is_some()
+        });
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        service.resume().expect("resume");
+        wait_until(|| reads.load(Ordering::SeqCst) >= 2);
         assert!(
             store
                 .list_history(paste_domain::SearchPage::default())
                 .expect("history")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn queued_interruptions_beyond_the_pre_poll_batch_still_prevent_storage() {
+        for privacy in [false, true] {
+            let (service, store, release, _) = blocked_capture();
+            for _ in 0..64 {
+                service.resume().expect("queue harmless duplicate");
+            }
+            if privacy {
+                service
+                    .update_preferences(CapturePreferences {
+                        excluded_bundle_ids: vec!["com.synthetic.Editor".into()],
+                        ..Default::default()
+                    })
+                    .expect("change privacy policy");
+            } else {
+                service.pause(None).expect("pause");
+            }
+            release.send(()).expect("finish synthetic read");
+            wait_until(|| {
+                let status = service.status().expect("worker status");
+                status.control_pending.is_none() && status.last_change_count == Some(7)
+            });
+            assert!(
+                store
+                    .list_history(paste_domain::SearchPage::default())
+                    .expect("history")
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -659,7 +757,12 @@ mod tests {
             .resume()
             .expect("last request wins after confirmation");
         let mut stopped = false;
-        process_controls(&receiver, &mut coordinator, &service.status, &mut stopped);
+        process_controls(
+            receiver.try_iter().take(64),
+            &mut coordinator,
+            &service.status,
+            &mut stopped,
+        );
         let intermediate = service.status().expect("only older commands processed");
         assert_eq!(
             intermediate.control_pending,
@@ -667,7 +770,12 @@ mod tests {
         );
         assert!(intermediate.paused);
         assert!(intermediate.revision > latest.revision);
-        process_controls(&receiver, &mut coordinator, &service.status, &mut stopped);
+        process_controls(
+            receiver.try_iter(),
+            &mut coordinator,
+            &service.status,
+            &mut stopped,
+        );
         let confirmed = service.status().expect("latest command processed");
         assert!(confirmed.control_pending.is_none());
         assert!(!confirmed.paused);
@@ -835,25 +943,63 @@ mod tests {
     }
 
     #[test]
+    fn worker_waits_for_controls_when_paused_and_honors_retry_and_resume_deadlines() {
+        let mut schedule = CaptureSchedule::default();
+        let now = Instant::now();
+        let wall = Utc::now();
+        let poll = Some(StdDuration::from_millis(125));
+        assert_eq!(schedule.wait_duration(PauseState::Running, now, wall), poll);
+        assert_eq!(
+            schedule.wait_duration(PauseState::Indefinite, now, wall),
+            None
+        );
+        assert_eq!(
+            schedule.wait_duration(PauseState::Until(wall), now, wall),
+            poll
+        );
+        assert_eq!(
+            schedule.wait_duration(
+                PauseState::Until(wall + Duration::milliseconds(42)),
+                now,
+                wall
+            ),
+            Some(StdDuration::from_millis(42)),
+        );
+        assert_eq!(
+            schedule.wait_duration(PauseState::Until(wall + Duration::minutes(10)), now, wall),
+            Some(StdDuration::from_secs(1)),
+        );
+        schedule.observe(now, true);
+        assert_eq!(
+            schedule.wait_duration(
+                PauseState::Running,
+                now + StdDuration::from_millis(10),
+                wall
+            ),
+            Some(StdDuration::from_millis(240)),
+        );
+    }
+
+    #[test]
     fn storage_retry_backs_off_without_delaying_controls_or_recovery_reset() {
-        let mut retry = CaptureRetry::default();
+        let mut schedule = CaptureSchedule::default();
         let mut now = Instant::now();
-        assert!(retry.ready(now, true));
+        assert!(schedule.ready(now, true));
         for delay in [250, 500, 1_000, 2_000, 4_000, 5_000, 5_000] {
-            retry.observe(now, true);
-            assert!(!retry.ready(now, true));
+            schedule.observe(now, true);
+            assert!(!schedule.ready(now, true));
             assert!(
-                retry.ready(now, false),
+                schedule.ready(now, false),
                 "pause/privacy cleared memory; process its event now"
             );
-            assert!(!retry.ready(now + StdDuration::from_millis(delay - 1), true));
+            assert!(!schedule.ready(now + StdDuration::from_millis(delay - 1), true));
             now += StdDuration::from_millis(delay);
-            assert!(retry.ready(now, true));
+            assert!(schedule.ready(now, true));
         }
-        retry.observe(now, false);
-        assert!(retry.ready(now, true));
-        retry.observe(now, true);
-        assert!(!retry.ready(now + StdDuration::from_millis(249), true));
-        assert!(retry.ready(now + StdDuration::from_millis(250), true));
+        schedule.observe(now, false);
+        assert!(schedule.ready(now, true));
+        schedule.observe(now, true);
+        assert!(!schedule.ready(now + StdDuration::from_millis(249), true));
+        assert!(schedule.ready(now + StdDuration::from_millis(250), true));
     }
 }

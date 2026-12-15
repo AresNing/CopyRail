@@ -1,7 +1,15 @@
 use crate::i18n::{localized_format, t};
 use crate::workspace_protocol::{WorkspaceContent, WorkspaceKey, WorkspaceSnapshot};
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
 
+mod history;
+
+use crate::card_visual::CardVisual;
 use crate::context_action::ContextAction;
 use crate::drag_drop::{self, DropTarget};
 use crate::drag_gesture::CardPress;
@@ -12,7 +20,7 @@ use js_sys::Promise;
 use leptos::{ev, html, prelude::*, task::spawn_local};
 use paste_domain::{
     CapturePreferences, ClipId, ClipItem, ContentKind, DesktopOption, DesktopOptionUpdate,
-    DesktopPreferences, DeviceId, Pinboard, PinboardId, SearchFacets,
+    DesktopPreferences, DeviceId, PinboardId, PinboardTab, SearchFacets,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use wasm_bindgen::prelude::*;
@@ -253,7 +261,7 @@ struct GestureTraceRequest {
     events: Vec<GestureTrace>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct CaptureStatus {
     #[serde(default)]
@@ -273,7 +281,7 @@ struct RestoreResult {
     paste_requested: bool,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct PreviewResult {
     media_type: String,
@@ -600,6 +608,123 @@ fn js_error(value: JsValue) -> String {
     })
 }
 
+async fn load_history(context: &SearchContext) -> Result<Vec<ClipItem>, String> {
+    if !context.is_search() && context.board.is_none() {
+        return invoke(
+            "list_history",
+            &CommandArgs {
+                request: HistoryRequest {
+                    limit: 200,
+                    offset: context.history_offset,
+                },
+            },
+        )
+        .await;
+    }
+    invoke(
+        "search_history",
+        &CommandArgs {
+            request: SearchRequest {
+                text: context.text.clone(),
+                pinboard_id: context.scoped_board().map(|id| id.to_string()),
+                content_kinds: context.kind.into_iter().collect(),
+                source_bundle_ids: context.source.iter().cloned().collect(),
+                device_ids: context.device.iter().map(ToString::to_string).collect(),
+                copied_after_ms: context.days.map(|days| {
+                    (chrono::Utc::now() - chrono::Duration::days(days)).timestamp_millis()
+                }),
+                copied_before_ms: None,
+                limit: 200,
+                offset: 0,
+            },
+        },
+    )
+    .await
+}
+
+fn refresh_thumbnails(
+    items: &[ClipItem],
+    clips: ReadSignal<Vec<ClipItem>>,
+    work: &Rc<RefCell<history::Thumbnails<ClipId>>>,
+    previews: RwSignal<HashMap<ClipId, Arc<PreviewResult>>>,
+    loading: RwSignal<HashSet<ClipId>>,
+    editing: ReadSignal<HashSet<ClipId>>,
+) {
+    let media = items
+        .iter()
+        .filter(|item| matches!(item.content_kind, ContentKind::Image | ContentKind::Pdf))
+        .map(|item| (item.id, item.content_hash))
+        .collect::<Vec<_>>();
+    {
+        let mut jobs = work.borrow_mut();
+        previews.with_untracked(|cache| {
+            jobs.reconcile(&media, js_sys::Date::now(), |id| cache.contains_key(&id));
+        });
+        // Evict expired or replaced media before any new request starts.
+        if previews.with_untracked(|cache| cache.keys().any(|id| !jobs.accepts(*id))) {
+            previews.update(|cache| cache.retain(|id, _| jobs.accepts(*id)));
+        }
+    }
+    while let Some(first) = work.borrow_mut().start(js_sys::Date::now()) {
+        let work = Rc::clone(work);
+        spawn_local(async move {
+            let mut next = Some(first);
+            while let Some((id, hash)) = next {
+                // The search or the image itself can change while queued or
+                // while decoding. Never let a stale bitmap replace a newer one.
+                let current = || {
+                    !editing.with_untracked(|ids| ids.contains(&id))
+                        && clips.with_untracked(|items| {
+                            items
+                                .iter()
+                                .any(|item| item.id == id && item.content_hash == hash)
+                        })
+                };
+                if document().hidden() {
+                    work.borrow_mut().finish(id, true);
+                    break;
+                }
+                if current() {
+                    loading.update(|ids| {
+                        ids.insert(id);
+                    });
+                    let result = invoke::<PreviewResult>(
+                        "get_clip_thumbnail",
+                        &CommandArgs {
+                            request: PreviewRequest {
+                                clip_id: id.to_string(),
+                            },
+                        },
+                    )
+                    .await;
+                    if let Ok(preview) = result
+                        && current()
+                    {
+                        previews.update(|cache| {
+                            cache.insert(id, Arc::new(preview));
+                        });
+                    }
+                    if !editing.with_untracked(|ids| ids.contains(&id)) {
+                        loading.update(|ids| {
+                            ids.remove(&id);
+                        });
+                    }
+                }
+                let mut jobs = work.borrow_mut();
+                jobs.finish(id, !current());
+                next = jobs.start(js_sys::Date::now());
+            }
+        });
+    }
+}
+
+#[derive(Default)]
+struct RefreshTimers {
+    history: history::Refresh,
+    pinboards: history::Refresh,
+    capture: history::Refresh,
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     let role = window_role();
@@ -607,45 +732,108 @@ pub fn App() -> impl IntoView {
     let native_rail = role == "main";
     crate::i18n::init();
     let (clips, set_clips) = signal(Vec::<ClipItem>::new());
-    let (pinboards, set_pinboards) = signal(Vec::<Pinboard>::new());
+    let cards = Memo::new(move |_| {
+        let language = crate::i18n::language();
+        clips.with(|items| {
+            items
+                .iter()
+                .map(|item| Arc::new(CardVisual::from_clip(item, language)))
+                .collect::<Vec<_>>()
+        })
+    });
+    let (pinboards, set_pinboards) = signal(Vec::<PinboardTab>::new());
     let (active_pinboard, set_active_pinboard) = signal(None::<PinboardId>);
     let (query, set_query) = signal(String::new());
     let (selected, set_selected) = signal(0_usize);
+    let timers = StoredValue::new_local(Rc::new(RefreshTimers::default()));
+    let request_refresh = move || timers.with_value(|timers| timers.history.request());
+    let resume_readers = move || {
+        timers.with_value(|timers| {
+            timers.history.request();
+            timers.pinboards.request();
+            timers.capture.request();
+        })
+    };
+    // WebKit can show a window without a new rail invocation, for example
+    // after changing Spaces. Resume the readers without resetting selection.
+    let visible = Closure::<dyn FnMut()>::new(move || {
+        if !document().hidden() {
+            resume_readers();
+        }
+    });
+    let _ = document()
+        .add_event_listener_with_callback("visibilitychange", visible.as_ref().unchecked_ref());
+    let visible = StoredValue::new_local(visible);
+    on_cleanup(move || {
+        let _ = visible.try_with_value(|callback| {
+            let _ = document().remove_event_listener_with_callback(
+                "visibilitychange",
+                callback.as_ref().unchecked_ref(),
+            );
+        });
+    });
+    if !auxiliary {
+        drag_drop::subscribe(
+            "history-changed",
+            Callback::new(move |_| request_refresh()),
+            Callback::new(move |_| {}),
+        );
+    }
     let opening_epoch = RwSignal::new(1_u64);
     let opening_prepared = StoredValue::new(0_u64);
     let opening_completed = RwSignal::new(0_u64);
     if native_rail {
         drag_drop::subscribe(
             "pasters-rail-opened",
-            Callback::new(move |_| opening_epoch.update(|epoch| *epoch = epoch.wrapping_add(1))),
+            Callback::new(move |_| {
+                opening_epoch.update(|epoch| *epoch = epoch.wrapping_add(1));
+                resume_readers();
+            }),
             Callback::new(move |_| {}),
         );
     }
     let (selected_ids, set_selected_ids) = signal(HashSet::<ClipId>::new());
     let (selection_anchor, set_selection_anchor) = signal(0_usize);
     let (stack, set_stack) = signal(Vec::<ClipId>::new());
+    let stack_positions = Memo::new(move |_| {
+        stack.with(|ids| {
+            ids.iter()
+                .enumerate()
+                .map(|(index, &id)| (id, index + 1))
+                .collect::<HashMap<_, _>>()
+        })
+    });
+    let (settings_open, set_settings_open) = signal(false);
     let (status, set_status) = signal(None::<CaptureStatus>);
     let capture_request_busy = RwSignal::new(None::<&'static str>);
     let capture_isolated = Memo::new(move |_| status.get().is_some_and(|value| value.isolated));
     let apply_capture_status = Callback::new(move |incoming: CaptureStatus| {
-        set_status.update(|current| {
-            if current
-                .as_ref()
-                .is_none_or(|value| incoming.revision >= value.revision)
-            {
-                *current = Some(incoming);
-            }
-        });
+        // Paused countdown labels still need periodic time updates.
+        if status.with_untracked(|current| {
+            current.as_ref().is_none_or(|value| {
+                incoming.revision >= value.revision
+                    && (incoming != *value || incoming.paused_until_ms.is_some())
+            })
+        }) {
+            set_status.set(Some(incoming));
+        }
     });
-    // Every webview needs authoritative worker confirmations, including the
-    // detached settings panel. Do not couple status to history loading, which
-    // is deliberately skipped in that panel and suspended during rail gestures.
+    // The detached workspace only displays capture state while showing settings.
+    // The worker itself keeps running while both windows are hidden.
     spawn_local(async move {
+        let timers = timers.get_value();
         loop {
-            if let Ok(current) = invoke::<CaptureStatus>("capture_status", &EmptyArgs {}).await {
+            timers.capture.begin();
+            let visible = !document().hidden() && (!auxiliary || settings_open.get_untracked());
+            if visible
+                && let Ok(current) = invoke::<CaptureStatus>("capture_status", &EmptyArgs {}).await
+            {
                 apply_capture_status.run(current);
             }
-            TimeoutFuture::new(500).await;
+            timers
+                .capture
+                .wait(TimeoutFuture::new(if visible { 500 } else { 5_000 }))
+                .await;
         }
     });
     let pending_capture_control = move || {
@@ -718,12 +906,18 @@ pub fn App() -> impl IntoView {
     });
     let context_menu_callback = StoredValue::new(None::<Callback<(ClipId, f64, f64)>>);
     let placement_busy = RwSignal::new(false);
-    let order_revision = RwSignal::new(0_u64);
+    let snapshot_revision = RwSignal::new(0_u64);
+    // A local commit invalidates both history and board reads already in
+    // flight. Otherwise an older snapshot can resurrect a deleted card or
+    // silently replace a just-saved title, image or selection.
+    let history_committed = move || {
+        snapshot_revision.update(|revision| *revision = revision.wrapping_add(1));
+        request_refresh();
+    };
     let tab_drag = RwSignal::new(None::<PinboardId>);
     let tab_hover = RwSignal::new(None::<(PinboardId, bool)>);
     let tab_pointer = RwSignal::new(None::<(PinboardId, i32, i32)>);
     let tab_click_suppressed = RwSignal::new(false);
-    let (settings_open, set_settings_open) = signal(false);
     let settings_tab = RwSignal::new("general");
     let (pinboard_creator_open, set_pinboard_creator_open) = signal(false);
     let (pinboard_editor_open, set_pinboard_editor_open) = signal(false);
@@ -937,9 +1131,9 @@ pub fn App() -> impl IntoView {
         });
     });
 
-    let (previews, set_previews) = signal(HashMap::<ClipId, PreviewResult>::new());
-    let (preview_loading, set_preview_loading) = signal(HashSet::<ClipId>::new());
-    let preview_attempts = RwSignal::new(HashMap::<ClipId, ([u8; 32], f64)>::new());
+    let previews = RwSignal::new(HashMap::<ClipId, Arc<PreviewResult>>::new());
+    let preview_loading = RwSignal::new(HashSet::<ClipId>::new());
+    let age_tick = RwSignal::new(chrono::Utc::now().timestamp() / 15);
     let source_icons = RwSignal::new(crate::source_icon::IconCache::<String>::default());
     let icons_loading = RwSignal::new(false);
     let (preview_open, set_preview_open) = signal(None::<ClipId>);
@@ -1122,9 +1316,30 @@ pub fn App() -> impl IntoView {
     let loaded_context = RwSignal::new(None::<SearchContext>);
     let results_pending =
         Memo::new(move |_| loaded_context.get().as_ref() != Some(&search_context.get()));
+    let locate_epoch = StoredValue::new(0_u64);
+    let activate_tab =
+        move |board: Option<PinboardId>| {
+            locate_epoch.set_value(locate_epoch.get_value().wrapping_add(1));
+            set_jump_target.set(None);
+            set_pinboard_editor_open.set(false);
+            // Re-selecting the same tab does not change the query. Select the
+            // first card now, even if idle polling will reuse the loaded page.
+            if active_pinboard.get_untracked() == board && history_offset.get_untracked() == 0 {
+                set_selected.set(0);
+                set_selection_anchor.set(0);
+                set_selected_ids.set(clips.with_untracked(|items| {
+                    items.first().map(|item| item.id).into_iter().collect()
+                }));
+            } else {
+                set_active_pinboard.set(board);
+                set_history_offset.set(0);
+            }
+        };
     // A changed request must not leave old cards available to click or paste.
     Effect::new(move |_| {
         let _ = search_context.get();
+        request_refresh();
+        loaded_context.set(None);
         set_clips.set(Vec::new());
         set_selected.set(0);
         set_selected_ids.set(HashSet::new());
@@ -1138,35 +1353,125 @@ pub fn App() -> impl IntoView {
         }
     });
 
+    // Only the webview rendering settings reads its data. Reopening before a
+    // timeout (or an IPC response) must not revive the previous panel's worker.
+    let settings_epoch = StoredValue::new(0_u64);
     Effect::new(move |_| {
-        if settings_open.get() {
-            spawn_local(async move {
-                loop {
-                    TimeoutFuture::new(2_000).await;
-                    if !settings_open.get_untracked() {
+        let epoch = settings_epoch.get_value().wrapping_add(1);
+        settings_epoch.set_value(epoch);
+        if !settings_open.get() || native_rail {
+            return;
+        }
+        refresh_shortcut.run(());
+        timers.with_value(|timers| timers.capture.request());
+        spawn_local(async move {
+            let current_panel =
+                || settings_open.get_untracked() && settings_epoch.get_value() == epoch;
+            if let Ok(current) =
+                invoke::<PermissionStatus>("get_permission_status", &EmptyArgs {}).await
+                && current_panel()
+            {
+                set_permission_status.set(Some(current));
+            }
+            if current_panel()
+                && let Ok(current) =
+                    invoke::<McpAccessStatus>("get_mcp_access_status", &EmptyArgs {}).await
+                && current_panel()
+            {
+                set_mcp_status.set(Some(current));
+            }
+            let mut opening = true;
+            while current_panel() {
+                if opening || !document().hidden() {
+                    opening = false;
+                    let status = invoke::<SyncStatus>("get_sync_status", &EmptyArgs {}).await;
+                    if !current_panel() {
                         break;
                     }
-                    if let Ok(current) =
-                        invoke::<SyncStatus>("get_sync_status", &EmptyArgs {}).await
-                    {
-                        set_sync_status.set(Some(current));
+                    if let Ok(status) = status {
+                        set_sync_status.set(Some(status));
                     }
-                    if let Ok(conflicts) =
-                        invoke::<Vec<SyncConflictView>>("list_sync_conflicts", &EmptyArgs {}).await
-                    {
+                    let conflicts =
+                        invoke::<Vec<SyncConflictView>>("list_sync_conflicts", &EmptyArgs {}).await;
+                    if !current_panel() {
+                        break;
+                    }
+                    if let Ok(conflicts) = conflicts {
                         set_sync_conflicts.set(conflicts);
                     }
-                    if let Ok(conflicts) =
+                    let shared =
                         invoke::<Vec<SharedConflictView>>("list_shared_conflicts", &EmptyArgs {})
-                            .await
-                    {
-                        set_shared_conflicts.set(conflicts);
+                            .await;
+                    if !current_panel() {
+                        break;
                     }
+                    if let Ok(shared) = shared {
+                        set_shared_conflicts.set(shared);
+                    }
+                }
+                TimeoutFuture::new(2_000).await;
+            }
+        });
+    });
+
+    // Metadata must not block a search. Facets require aggregate database
+    // queries, and are only consumed by the open filter menu.
+    let facets_epoch = StoredValue::new(0_u64);
+    Effect::new(move |_| {
+        let epoch = facets_epoch.get_value().wrapping_add(1);
+        facets_epoch.set_value(epoch);
+        if filter_menu_open.get() && !auxiliary {
+            spawn_local(async move {
+                let current_menu =
+                    || filter_menu_open.get_untracked() && facets_epoch.get_value() == epoch;
+                while current_menu() {
+                    if !document().hidden()
+                        && let Ok(facets) =
+                            invoke::<SearchFacets>("list_search_facets", &EmptyArgs {}).await
+                        && current_menu()
+                        && search_facets.with_untracked(|old| *old != facets)
+                    {
+                        set_search_facets.set(facets);
+                    }
+                    TimeoutFuture::new(750).await;
                 }
             });
         }
     });
-
+    if !auxiliary {
+        spawn_local(async move {
+            let timers = timers.get_value();
+            loop {
+                timers.pinboards.begin();
+                let revision = snapshot_revision.get_untracked();
+                let stable = || {
+                    !placement_busy.get_untracked()
+                        && tab_drag.get_untracked().is_none()
+                        && !native_dragging.get_untracked()
+                        && !context_menu_open.get_untracked()
+                        && card_press.get_untracked().is_none()
+                        && revision == snapshot_revision.get_untracked()
+                };
+                if !document().hidden()
+                    && stable()
+                    && let Ok(items) =
+                        invoke::<Vec<PinboardTab>>("list_pinboard_tabs", &EmptyArgs {}).await
+                    && stable()
+                    && pinboards.with_untracked(|old| *old != items)
+                {
+                    set_pinboards.set(items);
+                }
+                timers
+                    .pinboards
+                    .wait(TimeoutFuture::new(if document().hidden() {
+                        5_000
+                    } else {
+                        750
+                    }))
+                    .await;
+            }
+        });
+    }
     spawn_local(async move {
         if let Ok(settings) =
             invoke::<paste_domain::LanguageSettings>("get_language_settings", &EmptyArgs {}).await
@@ -1177,6 +1482,7 @@ pub fn App() -> impl IntoView {
         refresh_shortcut.run(());
         if let Ok(preferences) =
             invoke::<CapturePreferences>("get_capture_preferences", &EmptyArgs {}).await
+            && capture_edit_epoch.get_untracked() == 0
         {
             set_retention_days.set(optional_number(preferences.retention.max_age_days));
             set_retention_items.set(optional_number(preferences.retention.max_unpinned_items));
@@ -1199,16 +1505,32 @@ pub fn App() -> impl IntoView {
         {
             set_permission_status.set(Some(current));
         }
+    });
+    spawn_local(async move {
         if auxiliary {
             return;
         }
-        loop {
-            if native_dragging.get_untracked()
+        let timers = timers.get_value();
+        let refresh = &timers.history;
+        let mut idle = history::IdlePage::default();
+        let thumbnails = Rc::new(RefCell::new(history::Thumbnails::default()));
+        let interacting = move || {
+            native_dragging.get_untracked()
                 || context_menu_open.get_untracked()
                 || card_press.get_untracked().is_some()
                 || tab_drag.get_untracked().is_some()
                 || placement_busy.get_untracked()
-            {
+        };
+        loop {
+            let opening = opening_epoch.get_untracked();
+            let explicit_open =
+                native_rail && opening != 1 && opening_completed.get_untracked() != opening;
+            if document().hidden() && !explicit_open {
+                refresh.begin();
+                refresh.wait(TimeoutFuture::new(5_000)).await;
+                continue;
+            }
+            if interacting() {
                 TimeoutFuture::new(100).await;
                 continue;
             }
@@ -1292,69 +1614,51 @@ pub fn App() -> impl IntoView {
                 opening_prepared.set_value(requested_opening);
                 TimeoutFuture::new(0).await;
             }
-            let requested_revision = order_revision.get_untracked();
+            let requested_revision = snapshot_revision.get_untracked();
             let requested_context = search_context.get_untracked();
-            let text = requested_context.text.clone();
-            let pinboard_id = requested_context.scoped_board().map(|id| id.to_string());
-            let content_kinds = requested_context.kind.into_iter().collect::<Vec<_>>();
-            let source_bundle_ids = requested_context
-                .source
-                .clone()
-                .into_iter()
-                .collect::<Vec<_>>();
-            let device_ids = requested_context
-                .device
-                .map(|id| id.to_string())
-                .into_iter()
-                .collect::<Vec<_>>();
-            let copied_after_ms = requested_context
-                .days
-                .map(|days| (chrono::Utc::now() - chrono::Duration::days(days)).timestamp_millis());
-            let has_filters = pinboard_id.is_some()
-                || !content_kinds.is_empty()
-                || !source_bundle_ids.is_empty()
-                || !device_ids.is_empty()
-                || copied_after_ms.is_some();
-            let loaded = if text.trim().is_empty() && !has_filters {
-                invoke::<Vec<ClipItem>>(
-                    "list_history",
-                    &CommandArgs {
-                        request: HistoryRequest {
-                            limit: 200,
-                            offset: requested_context.history_offset,
-                        },
-                    },
-                )
-                .await
-            } else {
-                invoke::<Vec<ClipItem>>(
-                    "search_history",
-                    &CommandArgs {
-                        request: SearchRequest {
-                            text,
-                            pinboard_id,
-                            content_kinds,
-                            source_bundle_ids,
-                            device_ids,
-                            copied_after_ms,
-                            copied_before_ms: None,
-                            limit: 200,
-                            offset: 0,
-                        },
-                    },
-                )
-                .await
+            let stale = || {
+                interacting()
+                    || requested_revision != snapshot_revision.get_untracked()
+                    || (native_rail && requested_opening != opening_epoch.get_untracked())
+                    || search_context.with_untracked(|context| *context != requested_context)
             };
-            if native_dragging.get_untracked()
-                || context_menu_open.get_untracked()
-                || card_press.get_untracked().is_some()
-                || tab_drag.get_untracked().is_some()
-                || placement_busy.get_untracked()
-                || requested_revision != order_revision.get_untracked()
-                || (native_rail && requested_opening != opening_epoch.get_untracked())
-                || requested_context != search_context.get_untracked()
+            // Coalesce bursts of typing, but do not delay opening the rail,
+            // selecting a board, or refreshing an already visible query.
+            if !requested_context.text.trim().is_empty() && results_pending.get_untracked() {
+                TimeoutFuture::new(45).await;
+                if stale() {
+                    continue;
+                }
+            }
+            let tick = chrono::Utc::now().timestamp() / 15;
+            if tick != age_tick.get_untracked() {
+                age_tick.set(tick);
+            }
+            // Only the timer path pays for a version probe. User input and
+            // capture notifications go straight to the actual page request.
+            let explicit = refresh.begin();
+            let revision = if explicit
+                || results_pending.get_untracked()
+                || requested_context.days.is_some()
+                || jump_target.get_untracked().is_some()
+                || icons_loading.get_untracked()
             {
-                TimeoutFuture::new(100).await;
+                None
+            } else {
+                let revision = invoke::<(i64, i64)>("history_revision", &EmptyArgs {})
+                    .await
+                    .ok();
+                if stale() || (document().hidden() && !explicit_open) {
+                    continue;
+                }
+                revision
+            };
+            if idle.can_reuse(revision) {
+                refresh.wait(TimeoutFuture::new(750)).await;
+                continue;
+            }
+            let loaded = load_history(&requested_context).await;
+            if stale() {
                 continue;
             }
             match loaded {
@@ -1391,7 +1695,7 @@ pub fn App() -> impl IntoView {
                     {
                         // A background refresh must not silently replace the
                         // selected ID when new captures push it off this page.
-                        if let Ok(found) = invoke::<HistoryPositionResult>(
+                        let position = invoke::<HistoryPositionResult>(
                             "history_position",
                             &CommandArgs {
                                 request: ClipRequest {
@@ -1399,13 +1703,15 @@ pub fn App() -> impl IntoView {
                                 },
                             },
                         )
-                        .await
+                        .await;
+                        if stale()
+                            || clips.with_untracked(|old| {
+                                old.get(selected.get_untracked()).map(|item| item.id)
+                            }) != Some(id)
                         {
-                            if requested_context != search_context.get_untracked()
-                                || requested_opening != opening_epoch.get_untracked()
-                            {
-                                continue;
-                            }
+                            continue;
+                        }
+                        if let Ok(found) = position {
                             let offset = found.position.saturating_sub(3);
                             if offset != requested_context.history_offset {
                                 set_history_offset.set(offset);
@@ -1414,102 +1720,55 @@ pub fn App() -> impl IntoView {
                             }
                         }
                     }
-                    let retain_index = |index: usize| {
-                        if loaded_context.get_untracked().as_ref() == Some(&requested_context)
-                            && let Some(id) =
-                                clips.with_untracked(|old| old.get(index).map(|item| item.id))
-                            && let Some(next) = items.iter().position(|item| item.id == id)
-                        {
-                            next
-                        } else {
-                            index.min(items.len().saturating_sub(1))
-                        }
-                    };
-                    let selected_index = retain_index(selected.get_untracked());
-                    set_selection_anchor.set(retain_index(selection_anchor.get_untracked()));
-                    let valid_ids = items.iter().map(|item| item.id).collect::<HashSet<_>>();
-                    set_selected.set(selected_index);
-                    set_selected_ids.update(|ids| ids.retain(|id| valid_ids.contains(id)));
-                    if selected_ids.get_untracked().is_empty()
-                        && let Some(item) = items.get(selected_index)
+                    let changed = clips.with_untracked(|old| *old != items);
+                    if changed
+                        || results_pending.get_untracked()
+                        || jump_target.get_untracked().is_some()
+                        || (!items.is_empty() && selected_ids.with_untracked(HashSet::is_empty))
                     {
-                        set_selected_ids.set(HashSet::from([item.id]));
-                        set_selection_anchor.set(selected_index);
-                    }
-                    if let Some(target) = jump_target.get_untracked()
-                        && let Some(index) = items.iter().position(|item| item.id == target)
-                    {
-                        set_selected.set(index);
-                        set_selected_ids.set(HashSet::from([target]));
-                        set_selection_anchor.set(index);
-                        set_jump_target.set(None);
-                    }
-                    let stale_previews = previews
-                        .with_untracked(|cached| cached.keys().any(|id| !valid_ids.contains(id)));
-                    if stale_previews {
-                        set_previews.update(|cached| cached.retain(|id, _| valid_ids.contains(id)));
-                    }
-                    preview_attempts
-                        .update(|attempts| attempts.retain(|id, _| valid_ids.contains(id)));
-                    for (clip_id, content_hash) in items
-                        .iter()
-                        .filter(|item| {
-                            matches!(item.content_kind, ContentKind::Image | ContentKind::Pdf)
-                        })
-                        .map(|item| (item.id, item.content_hash))
-                    {
-                        let now = js_sys::Date::now();
-                        let same_attempt = preview_attempts
-                            .with_untracked(|attempts| attempts.get(&clip_id).copied())
-                            .filter(|(hash, _)| *hash == content_hash);
-                        if preview_loading.get_untracked().contains(&clip_id)
-                            || same_attempt.is_some_and(|(_, at)| {
-                                previews.get_untracked().contains_key(&clip_id)
-                                    || now - at < 60_000.0
-                            })
-                        {
-                            continue;
-                        }
-                        // Content-hash changes invalidate the card bitmap. A
-                        // failed/encrypted PDF is retried at most once/minute,
-                        // not on every background history poll.
-                        if previews.with_untracked(|cached| cached.contains_key(&clip_id)) {
-                            set_previews.update(|cached| {
-                                cached.remove(&clip_id);
-                            });
-                        }
-                        preview_attempts.update(|attempts| {
-                            attempts.insert(clip_id, (content_hash, now));
-                        });
-                        set_preview_loading.update(|loading| {
-                            loading.insert(clip_id);
-                        });
-                        spawn_local(async move {
-                            let result = invoke::<PreviewResult>(
-                                "get_clip_thumbnail",
-                                &CommandArgs {
-                                    request: PreviewRequest {
-                                        clip_id: clip_id.to_string(),
-                                    },
-                                },
-                            )
-                            .await;
-                            if let Ok(preview) = result
-                                && clips.with_untracked(|items| {
-                                    items.iter().any(|item| {
-                                        item.id == clip_id && item.content_hash == content_hash
-                                    })
-                                })
+                        let retain_index = |index: usize| {
+                            if loaded_context.get_untracked().as_ref() == Some(&requested_context)
+                                && let Some(id) =
+                                    clips.with_untracked(|old| old.get(index).map(|item| item.id))
+                                && let Some(next) = items.iter().position(|item| item.id == id)
                             {
-                                set_previews.update(|items| {
-                                    items.insert(clip_id, preview);
-                                });
+                                next
+                            } else {
+                                index.min(items.len().saturating_sub(1))
                             }
-                            set_preview_loading.update(|loading| {
-                                loading.remove(&clip_id);
-                            });
-                        });
+                        };
+                        let selected_index = retain_index(selected.get_untracked());
+                        set_selection_anchor.set(retain_index(selection_anchor.get_untracked()));
+                        let valid_ids = items.iter().map(|item| item.id).collect::<HashSet<_>>();
+                        set_selected.set(selected_index);
+                        set_selected_ids.update(|ids| ids.retain(|id| valid_ids.contains(id)));
+                        if selected_ids.with_untracked(HashSet::is_empty)
+                            && let Some(item) = items.get(selected_index)
+                        {
+                            set_selected_ids.set(HashSet::from([item.id]));
+                            set_selection_anchor.set(selected_index);
+                        }
+                        if let Some(target) = jump_target.get_untracked() {
+                            // A clip can disappear between locating it and reading
+                            // the page. A resolved request must release the bookmark.
+                            set_jump_target.set(None);
+                            if let Some(index) = items.iter().position(|item| item.id == target) {
+                                set_selected.set(index);
+                                set_selected_ids.set(HashSet::from([target]));
+                                set_selection_anchor.set(index);
+                            }
+                        }
                     }
+                    // Retry failed previews and expired icons even if the
+                    // historical rows themselves are identical.
+                    refresh_thumbnails(
+                        &items,
+                        clips,
+                        &thumbnails,
+                        previews,
+                        preview_loading,
+                        image_edit_loading,
+                    );
                     if !icons_loading.get_untracked() {
                         let now = js_sys::Date::now() as u64;
                         let mut seen_sources = HashSet::new();
@@ -1562,74 +1821,70 @@ pub fn App() -> impl IntoView {
                             });
                         }
                     }
-                    let action_focus = document()
-                        .active_element()
-                        .filter(|element| element.matches(".card-actions button").unwrap_or(false))
-                        .and_then(|element| {
-                            let card = element.closest(".clip-card").ok().flatten()?;
-                            let selector = if element.matches(".locate-button").unwrap_or(false) {
-                                ".locate-button"
-                            } else {
-                                ".stack-toggle"
-                            };
-                            Some((element, card.id(), selector))
-                        });
-                    set_clips.set(items);
+                    // Leave the next poll free to load the next icon batch.
+                    idle.loaded(if icons_loading.get_untracked() {
+                        None
+                    } else {
+                        revision
+                    });
                     if native_rail && opening_completed.get_untracked() != requested_opening {
                         opening_completed.set(requested_opening);
                     }
-                    if let Some((previous, card_id, selector)) = action_focus {
-                        spawn_local(async move {
-                            TimeoutFuture::new(0).await;
-                            if previous.is_connected()
-                                || document()
-                                    .active_element()
-                                    .is_some_and(|element| element.tag_name() != "BODY")
-                            {
-                                return;
-                            }
-                            // Reordering can replace the keyed card, while a
-                            // remote deletion can remove it entirely. Never
-                            // override a focus change the user made meanwhile.
-                            let target = document()
-                                .get_element_by_id(&card_id)
-                                .and_then(|card| card.query_selector(selector).ok().flatten())
-                                .or_else(|| document().get_element_by_id("history-results"));
-                            if let Some(target) = target
-                                .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok())
-                            {
-                                if target.matches(".card-actions button").unwrap_or(false) {
-                                    focus_card_button(&target);
+                    if changed {
+                        let action_focus = document()
+                            .active_element()
+                            .filter(|element| {
+                                element.matches(".card-actions button").unwrap_or(false)
+                            })
+                            .and_then(|element| {
+                                let card = element.closest(".clip-card").ok().flatten()?;
+                                let selector = if element.matches(".locate-button").unwrap_or(false)
+                                {
+                                    ".locate-button"
                                 } else {
-                                    let _ = target.focus();
+                                    ".stack-toggle"
+                                };
+                                Some((element, card.id(), selector))
+                            });
+                        set_clips.set(items);
+                        if let Some((previous, card_id, selector)) = action_focus {
+                            spawn_local(async move {
+                                TimeoutFuture::new(0).await;
+                                if previous.is_connected()
+                                    || document()
+                                        .active_element()
+                                        .is_some_and(|element| element.tag_name() != "BODY")
+                                {
+                                    return;
                                 }
-                            }
-                        });
+                                // Reordering can replace the keyed card, while a
+                                // remote deletion can remove it entirely. Never
+                                // override a focus change the user made meanwhile.
+                                let target = document()
+                                    .get_element_by_id(&card_id)
+                                    .and_then(|card| card.query_selector(selector).ok().flatten())
+                                    .or_else(|| document().get_element_by_id("history-results"));
+                                if let Some(target) = target.and_then(|element| {
+                                    element.dyn_into::<web_sys::HtmlElement>().ok()
+                                }) {
+                                    if target.matches(".card-actions button").unwrap_or(false) {
+                                        focus_card_button(&target);
+                                    } else {
+                                        let _ = target.focus();
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
                 Err(message) => set_error.set(Some(message)),
             }
-            loaded_context.set(Some(requested_context.clone()));
-            if let Ok(items) = invoke::<Vec<Pinboard>>("list_pinboards", &EmptyArgs {}).await
-                && !placement_busy.get_untracked()
-                && tab_drag.get_untracked().is_none()
-                && requested_revision == order_revision.get_untracked()
-            {
-                set_pinboards.set(items);
+            if results_pending.get_untracked() {
+                loaded_context.set(Some(requested_context));
             }
-            if let Ok(facets) = invoke::<SearchFacets>("list_search_facets", &EmptyArgs {}).await {
-                set_search_facets.set(facets);
-            }
-            // Keep background refresh inexpensive, but wake promptly for typing,
-            // filter changes, board navigation, and history-position jumps.
-            for _ in 0..10 {
-                if requested_context != search_context.get_untracked()
-                    || (native_rail && requested_opening != opening_epoch.get_untracked())
-                {
-                    break;
-                }
-                TimeoutFuture::new(75).await;
-            }
+            // Some updates (MCP, external edits) have no native event. Keep
+            // one fallback timer, interrupted by user input and new captures.
+            refresh.wait(TimeoutFuture::new(750)).await;
         }
     });
 
@@ -1806,7 +2061,9 @@ pub fn App() -> impl IntoView {
     // drafts and renders just the current item, never a second history list.
     let workspace_snapshot = RwSignal::new(WorkspaceSnapshot::default());
     let apply_workspace = Callback::new(move |snapshot: WorkspaceSnapshot| {
-        if !auxiliary || snapshot.revision < workspace_snapshot.get_untracked().revision {
+        if !auxiliary
+            || snapshot.revision <= workspace_snapshot.with_untracked(|current| current.revision)
+        {
             return;
         }
         workspace_snapshot.set(snapshot.clone());
@@ -1824,8 +2081,9 @@ pub fn App() -> impl IntoView {
                     "advanced" => "advanced",
                     _ => "general",
                 });
-                set_settings_open.set(true);
-                refresh_shortcut.run(());
+                if !settings_open.get_untracked() {
+                    set_settings_open.set(true);
+                }
             }
             WorkspaceContent::Preview { clip } => {
                 set_settings_open.set(false);
@@ -1838,8 +2096,8 @@ pub fn App() -> impl IntoView {
                 loaded_context.set(Some(search_context.get_untracked()));
                 set_preview_open.set(Some(id));
                 if image {
-                    set_previews.set(HashMap::new());
-                    set_preview_loading.set(HashSet::from([id]));
+                    previews.set(HashMap::new());
+                    preview_loading.set(HashSet::from([id]));
                     spawn_local(async move {
                         let result = invoke::<PreviewResult>(
                             "get_clip_preview",
@@ -1856,23 +2114,23 @@ pub fn App() -> impl IntoView {
                                 .is_some_and(|item| item.id == id && item.content_hash == hash)
                         }) {
                             if let Ok(asset) = result {
-                                set_previews.update(|cache| {
-                                    cache.insert(id, asset);
+                                previews.update(|cache| {
+                                    cache.insert(id, Arc::new(asset));
                                 });
                             }
-                            set_preview_loading.set(HashSet::new());
+                            preview_loading.set(HashSet::new());
                         }
                     });
                 }
             }
         }
-        if !matches!(
-            workspace_snapshot.get_untracked().content,
-            WorkspaceContent::Closed
-        ) {
+        if workspace_snapshot
+            .with_untracked(|current| !matches!(current.content, WorkspaceContent::Closed))
+        {
             spawn_local(async move {
                 let _ = JsFuture::from(workspace_paint()).await;
-                if workspace_snapshot.get_untracked().revision == snapshot.revision
+                if workspace_snapshot.with_untracked(|current| current.revision)
+                    == snapshot.revision
                     && let Err(message) = invoke::<()>(
                         "present_workspace",
                         &WorkspaceReadyArgs {
@@ -1892,6 +2150,7 @@ pub fn App() -> impl IntoView {
             Callback::new(move |value| {
                 if let Ok(event) = serde_wasm_bindgen::from_value::<WorkspaceEvent>(value) {
                     apply_workspace.run(event.payload);
+                    resume_readers();
                 }
             }),
             Callback::new(move |message| set_error.set(Some(message))),
@@ -1902,11 +2161,14 @@ pub fn App() -> impl IntoView {
             loop {
                 if let Ok(snapshot) =
                     invoke::<WorkspaceSnapshot>("get_workspace", &EmptyArgs {}).await
-                    && snapshot.revision > workspace_snapshot.get_untracked().revision
+                    && snapshot.revision
+                        > workspace_snapshot.with_untracked(|current| current.revision)
                 {
                     apply_workspace.run(snapshot);
                 }
-                TimeoutFuture::new(500).await;
+                // Retain a low-rate reconciliation path even if a hidden
+                // window missed the event during asynchronous registration.
+                TimeoutFuture::new(if document().hidden() { 2_000 } else { 500 }).await;
             }
         });
         Effect::new(move |_| {
@@ -2018,8 +2280,12 @@ pub fn App() -> impl IntoView {
         focus_results.run(());
     });
     let locate_clip = Callback::new(move |clip_id: ClipId| {
+        let epoch = locate_epoch.get_value().wrapping_add(1);
+        locate_epoch.set_value(epoch);
+        let context = search_context.get_untracked();
+        let opening = opening_epoch.get_untracked();
         spawn_local(async move {
-            match invoke::<HistoryPositionResult>(
+            let position = invoke::<HistoryPositionResult>(
                 "history_position",
                 &CommandArgs {
                     request: ClipRequest {
@@ -2027,9 +2293,16 @@ pub fn App() -> impl IntoView {
                     },
                 },
             )
-            .await
+            .await;
+            if locate_epoch.get_value() != epoch
+                || context != search_context.get_untracked()
+                || opening != opening_epoch.get_untracked()
             {
+                return;
+            }
+            match position {
                 Ok(result) => {
+                    request_refresh();
                     dismiss_search.run(());
                     set_active_pinboard.set(None);
                     set_history_offset.set(result.position.saturating_sub(3));
@@ -2044,6 +2317,7 @@ pub fn App() -> impl IntoView {
         spawn_local(async move {
             match invoke::<Vec<ClipItem>>("undo_last_delete", &EmptyArgs {}).await {
                 Ok(items) if !items.is_empty() => {
+                    history_committed();
                     set_notice.set(Some(localized_format!(
                         "已恢复 {} 项内容。",
                         "Restored {} items.",
@@ -2062,7 +2336,8 @@ pub fn App() -> impl IntoView {
         }
         set_selected.set(0);
         set_selection_anchor.set(0);
-        set_selected_ids.set(clips.get_untracked().iter().map(|clip| clip.id).collect());
+        set_selected_ids
+            .set(clips.with_untracked(|items| items.iter().map(|clip| clip.id).collect()));
     });
     drag_drop::subscribe(
         "pasters-close-preview",
@@ -2191,8 +2466,8 @@ pub fn App() -> impl IntoView {
                 "select_all" => select_all_clips.run(()),
                 "copy" => {
                     let clip_ids = ordered_selection(
-                        &clips.get_untracked(),
-                        &selected_ids.get_untracked(),
+                        &clips.read_untracked(),
+                        &selected_ids.read_untracked(),
                         selected.get_untracked(),
                     );
                     if !clip_ids.is_empty() {
@@ -2230,6 +2505,13 @@ pub fn App() -> impl IntoView {
         });
     });
 
+    let hide_rail = Callback::new(move |()| {
+        spawn_local(async move {
+            if let Err(message) = invoke::<()>("hide_window", &EmptyArgs {}).await {
+                set_error.set(Some(message));
+            }
+        });
+    });
     let on_keydown = move |event: ev::KeyboardEvent| {
         if auxiliary && !event.is_composing() {
             if event.key() == "Escape" {
@@ -2280,7 +2562,7 @@ pub fn App() -> impl IntoView {
             // Control+Option belongs to VoiceOver, not timeline navigation.
             return;
         }
-        let current_clips = clips.get_untracked();
+        let current_clips = clips.read_untracked();
         let count = current_clips.len();
         let selected_clip = || {
             current_clips
@@ -2290,7 +2572,7 @@ pub fn App() -> impl IntoView {
         let selected_clip_ids = || {
             ordered_selection(
                 &current_clips,
-                &selected_ids.get_untracked(),
+                &selected_ids.read_untracked(),
                 selected.get_untracked(),
             )
         };
@@ -2754,7 +3036,7 @@ pub fn App() -> impl IntoView {
 
         if event.meta_key()
             && let Some(index) = quick_paste_index(&event.key())
-            && let Some(clip_id) = clips.get_untracked().get(index).map(|clip| clip.id)
+            && let Some(clip_id) = current_clips.get(index).map(|clip| clip.id)
         {
             event.prevent_default();
             spawn_local(async move {
@@ -2773,7 +3055,7 @@ pub fn App() -> impl IntoView {
         match event.key().as_str() {
             "Enter" => {
                 event.prevent_default();
-                let queued = stack.get_untracked().first().copied();
+                let queued = stack.with_untracked(|ids| ids.first().copied());
                 let clip_ids = queued.map_or_else(selected_clip_ids, |clip_id| vec![clip_id]);
                 if !clip_ids.is_empty() {
                     let plain_text = event.shift_key();
@@ -2818,6 +3100,7 @@ pub fn App() -> impl IntoView {
                         .await
                         {
                             Ok(()) => {
+                                history_committed();
                                 set_clips.update(|items| {
                                     items.retain(|item| !removed.contains(&item.id));
                                 });
@@ -2826,8 +3109,8 @@ pub fn App() -> impl IntoView {
                                 });
                                 set_selected_ids.set(HashSet::new());
                                 set_selected.update(|index| {
-                                    *index =
-                                        (*index).min(clips.get_untracked().len().saturating_sub(1));
+                                    *index = (*index)
+                                        .min(clips.with_untracked(Vec::len).saturating_sub(1));
                                 });
                                 set_error.set(None);
                             }
@@ -2837,9 +3120,10 @@ pub fn App() -> impl IntoView {
                 }
             }
             "Escape" if preview_open.get_untracked().is_some() => set_preview_open.set(None),
-            "Escape" => spawn_local(async {
-                let _ = invoke::<()>("hide_window", &EmptyArgs {}).await;
-            }),
+            "Escape" => {
+                event.prevent_default();
+                hide_rail.run(());
+            }
             _ => {}
         }
     };
@@ -2902,12 +3186,15 @@ pub fn App() -> impl IntoView {
         // Clear it at the accepted start (not on a possibly stale end event),
         // so cancellation or an invalid drop cannot leave false success text.
         set_notice.set(None);
-        let current_clips = clips.get_untracked();
-        let current_selection = selected_ids.get_untracked();
-        let clip_ids = if current_selection.contains(&clip_id) {
-            ordered_selection(&current_clips, &current_selection, selected.get_untracked())
+        let clip_ids = if selected_ids.with_untracked(|ids| ids.contains(&clip_id)) {
+            clips.with_untracked(|items| {
+                selected_ids
+                    .with_untracked(|ids| ordered_selection(items, ids, selected.get_untracked()))
+            })
         } else {
-            if let Some(index) = current_clips.iter().position(|clip| clip.id == clip_id) {
+            if let Some(index) =
+                clips.with_untracked(|items| items.iter().position(|clip| clip.id == clip_id))
+            {
                 set_selected.set(index);
                 set_selection_anchor.set(index);
             }
@@ -2976,8 +3263,10 @@ pub fn App() -> impl IntoView {
             else {
                 return;
             };
-            if clear_current {
-                native_feedback_active.set(event.placement_feedback.is_some());
+            let hovering = matches!(event.phase.as_str(), "enter" | "over");
+            let native_feedback = hovering && event.placement_feedback.is_some();
+            if clear_current && native_feedback_active.get_untracked() != native_feedback {
+                native_feedback_active.set(native_feedback);
             }
             if event.phase == "leave" {
                 drop_target.set(None);
@@ -2986,13 +3275,35 @@ pub fn App() -> impl IntoView {
             if placement_busy.get_untracked() {
                 return;
             }
-            if matches!(event.phase.as_str(), "enter" | "over") {
+            if hovering {
                 drag_drop::scroll_at_edge(event.x, event.y);
-                let next = drag_layouts.with_value(|state| {
-                    state
-                        .borrow_mut()
-                        .observe(&event.session_id, drag_drop::feedback_layout())
-                });
+            }
+            // Measure once after scrolling. All three consumers must see the
+            // same geometry, including the final hit test on a fresh drop.
+            let layout = drag_drop::feedback_layout();
+            let target = drag_drop::hit_test(
+                &layout,
+                event.x,
+                event.y,
+                active_pinboard.get_untracked(),
+                !search_active.get_untracked(),
+                &event.clip_ids,
+            );
+            let target = target
+                .filter(|target| !target.anchor.is_some_and(|id| event.clip_ids.contains(&id)));
+            let feedback_matches = if let Some(feedback) = event.placement_feedback.as_ref() {
+                feedback.target == target
+            } else {
+                event.tab_feedback.as_ref().is_none_or(|feedback| {
+                    feedback.target
+                        == layout
+                            .hit(event.x, event.y, layout.width, layout.height)
+                            .map(|tab| tab.id)
+                })
+            };
+            if hovering {
+                let next = drag_layouts
+                    .with_value(|state| state.borrow_mut().observe(&event.session_id, layout));
                 if let Some(request) = next {
                     spawn_local(async move {
                         let mut next = Some(request);
@@ -3010,25 +3321,10 @@ pub fn App() -> impl IntoView {
                         }
                     });
                 }
-            }
-            let target = drag_drop::hit_test(
-                event.x,
-                event.y,
-                active_pinboard.get_untracked(),
-                !search_active.get_untracked(),
-                &event.clip_ids,
-            );
-            let target = target
-                .filter(|target| !target.anchor.is_some_and(|id| event.clip_ids.contains(&id)));
-            let feedback_matches = if let Some(feedback) = event.placement_feedback.as_ref() {
-                feedback.target == target
-            } else {
-                event.tab_feedback.as_ref().is_none_or(|feedback| {
-                    feedback.target == drag_drop::tab_at_point(event.x, event.y)
-                })
-            };
-            if clear_current {
-                drop_target.set(target.filter(|_| feedback_matches));
+                let highlight = target.filter(|_| feedback_matches);
+                if clear_current && drop_target.get_untracked() != highlight {
+                    drop_target.set(highlight);
+                }
             }
             if event.phase != "drop" {
                 return;
@@ -3036,7 +3332,6 @@ pub fn App() -> impl IntoView {
             drag_layouts.with_value(|state| state.borrow_mut().finish(&event.session_id));
             if clear_current {
                 native_dragging.set(false);
-                native_feedback_active.set(false);
                 drop_target.set(None);
             }
             if !feedback_matches {
@@ -3049,7 +3344,7 @@ pub fn App() -> impl IntoView {
                 return;
             };
             placement_busy.set(true);
-            order_revision.update(|value| *value += 1);
+            snapshot_revision.update(|value| *value += 1);
             let count = event.clip_ids.len();
             let request = PlacePinboardClipsRequest {
                 pinboard_id: target.pinboard_id.to_string(),
@@ -3070,6 +3365,7 @@ pub fn App() -> impl IntoView {
                     Err(message) => set_error.set(Some(message)),
                 }
                 placement_busy.set(false);
+                request_refresh();
             });
         }),
         Callback::new(move |message| set_error.set(Some(message))),
@@ -3105,10 +3401,11 @@ pub fn App() -> impl IntoView {
             pinboard_ids: ordered.iter().map(|board| board.id.to_string()).collect(),
         };
         placement_busy.set(true);
-        order_revision.update(|value| *value += 1);
+        snapshot_revision.update(|value| *value += 1);
         spawn_local(async move {
-            match invoke::<Vec<Pinboard>>("reorder_pinboards", &CommandArgs { request }).await {
+            match invoke::<Vec<PinboardTab>>("reorder_pinboards", &CommandArgs { request }).await {
                 Ok(saved) => {
+                    history_committed();
                     set_pinboards.set(saved);
                     set_notice.set(Some(t("Pinboard 顺序已保存。").into()));
                     set_error.set(None);
@@ -3116,6 +3413,7 @@ pub fn App() -> impl IntoView {
                 Err(message) => set_error.set(Some(message)),
             }
             placement_busy.set(false);
+            request_refresh();
         });
     });
 
@@ -3145,12 +3443,13 @@ pub fn App() -> impl IntoView {
         spawn_local(async move {
             match invoke::<Option<BackupActionResult>>("restore_backup", &EmptyArgs {}).await {
                 Ok(Some(result)) => {
+                    history_committed();
                     set_stack.set(Vec::new());
                     set_selected.set(0);
                     set_selected_ids.set(HashSet::new());
                     set_selection_anchor.set(0);
-                    set_previews.set(HashMap::new());
-                    set_preview_loading.set(HashSet::new());
+                    previews.set(HashMap::new());
+                    preview_loading.set(HashSet::new());
                     set_preview_open.set(None);
                     if let Ok(preferences) =
                         invoke::<CapturePreferences>("get_capture_preferences", &EmptyArgs {}).await
@@ -3437,8 +3736,9 @@ pub fn App() -> impl IntoView {
             color: new_pinboard_color.get_untracked(),
         };
         spawn_local(async move {
-            match invoke::<Pinboard>("create_pinboard", &CommandArgs { request }).await {
+            match invoke::<PinboardTab>("create_pinboard", &CommandArgs { request }).await {
                 Ok(pinboard) => {
+                    history_committed();
                     let pinboard_id = pinboard.id;
                     set_pinboards.update(|items| items.push(pinboard));
                     set_active_pinboard.set(Some(pinboard_id));
@@ -3464,8 +3764,9 @@ pub fn App() -> impl IntoView {
             color: edit_pinboard_color.get_untracked(),
         };
         spawn_local(async move {
-            match invoke::<Pinboard>("update_pinboard", &CommandArgs { request }).await {
+            match invoke::<PinboardTab>("update_pinboard", &CommandArgs { request }).await {
                 Ok(updated) => {
+                    history_committed();
                     set_pinboards.update(|items| {
                         if let Some(item) = items.iter_mut().find(|item| item.id == updated.id) {
                             *item = updated;
@@ -3502,8 +3803,9 @@ pub fn App() -> impl IntoView {
             pinboard_ids: ordered.iter().map(|item| item.id.to_string()).collect(),
         };
         spawn_local(async move {
-            match invoke::<Vec<Pinboard>>("reorder_pinboards", &CommandArgs { request }).await {
+            match invoke::<Vec<PinboardTab>>("reorder_pinboards", &CommandArgs { request }).await {
                 Ok(saved) => {
+                    history_committed();
                     set_pinboards.set(saved);
                     set_notice.set(Some(t("Pinboard 顺序已保存。").into()));
                     set_error.set(None);
@@ -3532,17 +3834,21 @@ pub fn App() -> impl IntoView {
         spawn_local(async move {
             match invoke::<bool>("move_pinboard_item", &CommandArgs { request }).await {
                 Ok(true) => {
-                    let mut items = clips.get_untracked();
-                    if let Some(index) = items.iter().position(|item| item.id == clip_id) {
-                        let target = if direction < 0 {
-                            index.checked_sub(1)
-                        } else {
-                            let next = index + 1;
-                            (next < items.len()).then_some(next)
-                        };
-                        if let Some(target) = target {
-                            items.swap(index, target);
-                            set_clips.set(items);
+                    history_committed();
+                    if search_context.with_untracked(|context| context.scoped_board())
+                        == Some(pinboard_id)
+                        && let Some((index, target)) = clips.with_untracked(|items| {
+                            let index = items.iter().position(|item| item.id == clip_id)?;
+                            let target = if direction < 0 {
+                                index.checked_sub(1)?
+                            } else {
+                                index + 1
+                            };
+                            (target < items.len()).then_some((index, target))
+                        })
+                    {
+                        set_clips.update(|items| items.swap(index, target));
+                        if selected.get_untracked() == index {
                             set_selected.set(target);
                             set_selection_anchor.set(target);
                         }
@@ -3566,6 +3872,7 @@ pub fn App() -> impl IntoView {
         spawn_local(async move {
             match invoke::<bool>("delete_pinboard", &CommandArgs { request }).await {
                 Ok(true) => {
+                    history_committed();
                     set_pinboards.update(|items| items.retain(|item| item.id != pinboard_id));
                     set_active_pinboard.set(None);
                     set_pinboard_editor_open.set(false);
@@ -3600,11 +3907,12 @@ pub fn App() -> impl IntoView {
         if selected_values.len() != 1 {
             return;
         }
-        let Some(clip) = clips
-            .get_untracked()
-            .into_iter()
-            .find(|clip| selected_values.contains(&clip.id))
-        else {
+        let Some(clip) = clips.with_untracked(|items| {
+            items
+                .iter()
+                .find(|clip| selected_values.contains(&clip.id))
+                .cloned()
+        }) else {
             return;
         };
         if clip.content_kind == ContentKind::Image {
@@ -3654,11 +3962,12 @@ pub fn App() -> impl IntoView {
         if selected_values.len() != 1 {
             return;
         }
-        let Some(clip) = clips
-            .get_untracked()
-            .into_iter()
-            .find(|clip| selected_values.contains(&clip.id))
-        else {
+        let Some(clip) = clips.with_untracked(|items| {
+            items
+                .iter()
+                .find(|clip| selected_values.contains(&clip.id))
+                .cloned()
+        }) else {
             return;
         };
         set_content_editor_id.set(Some(clip.id));
@@ -3685,7 +3994,7 @@ pub fn App() -> impl IntoView {
         {
             return;
         }
-        let current = clips.get_untracked();
+        let current = clips.read_untracked();
         let Some(index) = current.iter().position(|clip| clip.id == clip_id) else {
             return;
         };
@@ -3693,7 +4002,7 @@ pub fn App() -> impl IntoView {
         // clicked card. The menu action always uses this exact ordered snapshot.
         let Some(ids) = crate::context_selection::resolve(
             &current.iter().map(|clip| clip.id).collect::<Vec<_>>(),
-            &selected_ids.get_untracked(),
+            &selected_ids.read_untracked(),
             clip_id,
         ) else {
             return;
@@ -3805,7 +4114,7 @@ pub fn App() -> impl IntoView {
                             },
                         )
                         .await?;
-                        order_revision.update(|revision| *revision = revision.wrapping_add(1));
+                        history_committed();
                         set_notice.set(Some(t("Pinboard 归属已更新，剪贴板历史保持不变。").into()));
                     }
                     ContextAction::Delete => {
@@ -3822,7 +4131,7 @@ pub fn App() -> impl IntoView {
                         set_stack.update(|stack| stack.retain(|id| !ids.contains(id)));
                         set_selected_ids.set(HashSet::new());
                         set_selected.set(0);
-                        order_revision.update(|revision| *revision = revision.wrapping_add(1));
+                        history_committed();
                         set_notice.set(Some(localized_format!("已删除 {} 项内容；⌘Z 可撤销。", "Deleted {} items. Press ⌘Z to undo.", ids.len())));
                     }
                 }
@@ -3862,6 +4171,7 @@ pub fn App() -> impl IntoView {
                 .await
                 {
                     Ok(()) => {
+                        history_committed();
                         set_clips.update(|items| {
                             if let Some(item) = items.iter_mut().find(|item| item.id == clip_id) {
                                 item.title = saved_title;
@@ -3914,6 +4224,7 @@ pub fn App() -> impl IntoView {
             };
             match result {
                 Ok(saved) => {
+                    history_committed();
                     let saved_id = saved.id;
                     set_clips.update(|items| {
                         if let Some(index) = items.iter().position(|item| item.id == saved_id) {
@@ -3926,13 +4237,11 @@ pub fn App() -> impl IntoView {
                             items.insert(0, saved);
                         }
                     });
-                    set_previews.update(|items| {
+                    previews.update(|items| {
                         items.remove(&saved_id);
                     });
                     if let Some(index) = clips
-                        .get_untracked()
-                        .iter()
-                        .position(|item| item.id == saved_id)
+                        .with_untracked(|items| items.iter().position(|item| item.id == saved_id))
                     {
                         set_selected.set(index);
                         set_selection_anchor.set(index);
@@ -3955,8 +4264,8 @@ pub fn App() -> impl IntoView {
 
     let pin_selected = Callback::new(move |pinboard_id: PinboardId| {
         let clip_ids = ordered_selection(
-            &clips.get_untracked(),
-            &selected_ids.get_untracked(),
+            &clips.read_untracked(),
+            &selected_ids.read_untracked(),
             selected.get_untracked(),
         );
         if !clip_ids.is_empty() {
@@ -3976,6 +4285,7 @@ pub fn App() -> impl IntoView {
                 .await
                 {
                     Ok(()) => {
+                        history_committed();
                         set_pin_menu_open.set(false);
                         set_error.set(None);
                     }
@@ -3991,8 +4301,8 @@ pub fn App() -> impl IntoView {
         }
         let pinboard_id = active_pinboard.get_untracked();
         let clip_ids = ordered_selection(
-            &clips.get_untracked(),
-            &selected_ids.get_untracked(),
+            &clips.read_untracked(),
+            &selected_ids.read_untracked(),
             selected.get_untracked(),
         );
         if let Some(pinboard_id) = pinboard_id
@@ -4015,6 +4325,7 @@ pub fn App() -> impl IntoView {
                 .await
                 {
                     Ok(()) => {
+                        history_committed();
                         set_clips.update(|items| {
                             items.retain(|item| !removed.contains(&item.id));
                         });
@@ -4050,15 +4361,17 @@ pub fn App() -> impl IntoView {
             .await;
             match result {
                 Ok(updated) => {
+                    history_committed();
+                    let updated_hash = updated.content_hash;
                     set_clips.update(|items| {
                         if let Some(item) = items.iter_mut().find(|item| item.id == clip_id) {
                             *item = updated;
                         }
                     });
-                    set_previews.update(|items| {
+                    previews.update(|items| {
                         items.remove(&clip_id);
                     });
-                    set_preview_loading.update(|items| {
+                    preview_loading.update(|items| {
                         items.insert(clip_id);
                     });
                     let refreshed = invoke::<PreviewResult>(
@@ -4070,21 +4383,33 @@ pub fn App() -> impl IntoView {
                         },
                     )
                     .await;
-                    set_preview_loading.update(|items| {
+                    preview_loading.update(|items| {
                         items.remove(&clip_id);
                     });
                     match refreshed {
-                        Ok(preview) => {
-                            set_previews.update(|items| {
-                                items.insert(clip_id, preview);
+                        Ok(preview)
+                            if clips.with_untracked(|items| {
+                                items.iter().any(|item| {
+                                    item.id == clip_id && item.content_hash == updated_hash
+                                })
+                            }) =>
+                        {
+                            previews.update(|items| {
+                                items.insert(clip_id, Arc::new(preview));
                             });
                             set_notice.set(Some(t("图片已在本地旋转并保存。").into()));
                             set_error.set(None);
                         }
+                        Ok(_) => {}
                         Err(message) => set_error.set(Some(message)),
                     }
                 }
-                Err(message) => set_error.set(Some(message)),
+                Err(message) => {
+                    preview_loading.update(|ids| {
+                        ids.remove(&clip_id);
+                    });
+                    set_error.set(Some(message));
+                }
             }
             set_image_edit_loading.update(|items| {
                 items.remove(&clip_id);
@@ -4114,6 +4439,7 @@ pub fn App() -> impl IntoView {
             .await
             {
                 Ok(result) => {
+                    history_committed();
                     set_clips.update(|items| {
                         if let Some(item) = items.iter_mut().find(|item| item.id == clip_id) {
                             *item = result.item;
@@ -4150,34 +4476,6 @@ pub fn App() -> impl IntoView {
         }
         if settings_open.get_untracked() != opening {
             set_settings_open.set(opening);
-        }
-        if opening {
-            refresh_shortcut.run(());
-            spawn_local(async move {
-                if let Ok(current) =
-                    invoke::<PermissionStatus>("get_permission_status", &EmptyArgs {}).await
-                {
-                    set_permission_status.set(Some(current));
-                }
-                if let Ok(current) = invoke::<SyncStatus>("get_sync_status", &EmptyArgs {}).await {
-                    set_sync_status.set(Some(current));
-                }
-                if let Ok(conflicts) =
-                    invoke::<Vec<SyncConflictView>>("list_sync_conflicts", &EmptyArgs {}).await
-                {
-                    set_sync_conflicts.set(conflicts);
-                }
-                if let Ok(conflicts) =
-                    invoke::<Vec<SharedConflictView>>("list_shared_conflicts", &EmptyArgs {}).await
-                {
-                    set_shared_conflicts.set(conflicts);
-                }
-                if let Ok(current) =
-                    invoke::<McpAccessStatus>("get_mcp_access_status", &EmptyArgs {}).await
-                {
-                    set_mcp_status.set(Some(current));
-                }
-            });
         }
         set_pin_menu_open.set(false);
         set_pinboard_creator_open.set(false);
@@ -4252,11 +4550,9 @@ pub fn App() -> impl IntoView {
                         type="search"
                         prop:value=move || query.get()
                         on:input=move |event| {
+                            set_jump_target.set(None);
                             set_query.set(event_target_value(&event));
                             set_history_offset.set(0);
-                            set_selected.set(0);
-                            set_selected_ids.set(HashSet::new());
-                            set_selection_anchor.set(0);
                         }
                     />
 
@@ -4270,10 +4566,10 @@ pub fn App() -> impl IntoView {
                         on:click=open_new_item
                     >"＋"</button>
                     {move || {
-                        let selection = selected_ids.get();
+                        let selection = selected_ids.read();
                         let editable = selection.len() == 1
                             && clips
-                                .get()
+                                .read()
                                 .iter()
                                 .any(|clip| {
                                     selection.contains(&clip.id)
@@ -4290,7 +4586,7 @@ pub fn App() -> impl IntoView {
                             >{move || t("编辑")}</button>
                         })
                     }}
-                    {move || (selected_ids.get().len() == 1).then(|| view! {
+                    {move || (selected_ids.with(HashSet::len) == 1).then(|| view! {
                         <button
                             class="content-action"
                             type="button"
@@ -4298,8 +4594,8 @@ pub fn App() -> impl IntoView {
                             on:click=open_rename_editor
                         >{move || t("命名")}</button>
                     })}
-                    {move || (selected_ids.get().len() > 1).then(|| view! {
-                        <span class="selection-count">{localized_format!("已选 {} 项", "{} selected", selected_ids.get().len())}</span>
+                    {move || (selected_ids.with(HashSet::len) > 1).then(|| view! {
+                        <span class="selection-count">{localized_format!("已选 {} 项", "{} selected", selected_ids.with(HashSet::len))}</span>
                     })}
                     {move || if active_pinboard.get().is_some() && !search_active.get() {
                         view! {
@@ -4310,7 +4606,7 @@ pub fn App() -> impl IntoView {
                                         && active_source.get().is_none()
                                         && active_device.get().is_none()
                                         && date_days.get().is_none()
-                                        && selected_ids.get().len() == 1;
+                                        && selected_ids.with(HashSet::len) == 1;
                                     sortable.then(|| view! {
                                         <button
                                             class="organize-button"
@@ -4348,13 +4644,13 @@ pub fn App() -> impl IntoView {
                     }}
                     <button
                         class="stack-button"
-                        class:active=move || !stack.get().is_empty()
+                        class:active=move || !stack.with(Vec::is_empty)
                         type="button"
                         title=move || t("清空待粘贴列表（不会删除历史）")
                         on:click=move |_| set_stack.set(Vec::new())
                     >
                         <span>{move || t("顺序粘贴")}</span>
-                        <strong>{move || stack.get().len()}</strong>
+                        <strong>{move || stack.with(Vec::len)}</strong>
                     </button>
                     {move || if capture_isolated.get() {
                         view! { <span class="native-test-badge" role="status" title=move || t("合成历史；不访问系统剪贴板或 iCloud")>{move || t("隔离验证")}</span> }.into_any()
@@ -4382,27 +4678,27 @@ pub fn App() -> impl IntoView {
                     >"⚙"</button>
 
                 </div>
+                <button
+                    class="rail-dismiss"
+                    type="button"
+                    aria-label=move || t("隐藏 CopyRail")
+                    title=move || t("隐藏 CopyRail（⇧⌘V）")
+                    on:click=move |_| hide_rail.run(())
+                >"×"</button>
                 <nav class="pinboards" aria-label="Pinboards">
                     <button
                         class="pinboard"
                         class:active=move || active_pinboard.get().is_none() && !search_active.get()
                         aria-current=move || (active_pinboard.get().is_none() && !search_active.get()).then_some("true")
                         type="button"
-                        on:click=move |_| {
-                            set_active_pinboard.set(None);
-                            set_pinboard_editor_open.set(false);
-                            set_history_offset.set(0);
-                            set_selected.set(0);
-                            set_selected_ids.set(HashSet::new());
-                            set_selection_anchor.set(0);
-                        }
+                        on:click=move |_| activate_tab(None)
                     >
                         <span class="pin-dot clipboard"></span>
                         {move || t("剪贴板")}
                     </button>
                     <For
                         each=move || pinboards.get()
-                        key=|pinboard| pinboard.id
+                        key=|pinboard| (pinboard.id, pinboard.name.clone(), pinboard.color.clone())
                         children=move |pinboard| {
                             let color = format!("--pin-color:{}", pinboard.color);
                             let pinboard_id = pinboard.id;
@@ -4451,12 +4747,7 @@ pub fn App() -> impl IntoView {
                                     type="button"
                                     on:click=move |_| {
                                         if tab_click_suppressed.get_untracked() { tab_click_suppressed.set(false); return; }
-                                        set_active_pinboard.set(Some(pinboard_id));
-                                        set_pinboard_editor_open.set(false);
-                                        set_history_offset.set(0);
-                                        set_selected.set(0);
-                                        set_selected_ids.set(HashSet::new());
-                                        set_selection_anchor.set(0);
+                                        activate_tab(Some(pinboard_id));
                                     }
                                 >
                                     <span class="pin-dot" style=color></span>
@@ -4517,9 +4808,6 @@ pub fn App() -> impl IntoView {
                             set_active_device.set(None);
                             set_date_days.set(None);
                             set_history_offset.set(0);
-                            set_selected.set(0);
-                            set_selected_ids.set(HashSet::new());
-                            set_selection_anchor.set(0);
                         }>{move || t("清除")}</button>
                     </header>
                     <section>
@@ -4552,7 +4840,7 @@ pub fn App() -> impl IntoView {
                                     sources.truncate(8);
                                     sources
                                 }
-                                key=|source| source.bundle_identifier.clone()
+                                key=|source| (source.bundle_identifier.clone(), source.display_name.clone(), source.item_count)
                                 children=move |source| {
                                     let bundle_id = source.bundle_identifier.clone();
                                     let selected_id = bundle_id.clone();
@@ -4578,7 +4866,7 @@ pub fn App() -> impl IntoView {
                         <div class="filter-chips facets">
                             <For
                                 each=move || search_facets.get().devices
-                                key=|device| device.id
+                                key=|device| (device.id, device.display_name.clone(), device.item_count)
                                 children=move |device| {
                                     let device_id = device.id;
                                     view! {
@@ -4880,8 +5168,7 @@ pub fn App() -> impl IntoView {
                                         set_query.set(String::new());
                                         set_active_kind.set(None); set_active_source.set(None);
                                         set_active_device.set(None); set_date_days.set(None);
-                                        set_history_offset.set(0); set_selected.set(0);
-                                        set_selected_ids.set(HashSet::new()); set_selection_anchor.set(0);
+                                        set_history_offset.set(0);
                                         if let Some(input) = search_input.get() { let _ = input.focus(); }
                                     }>{move || t("清除搜索与筛选")}</button> }.into_any()
                                 } else {
@@ -4892,21 +5179,23 @@ pub fn App() -> impl IntoView {
                     }>
                         <div class="card-track" role="row">
                             <For
-                                each=move || clips.get().into_iter().enumerate()
+                                each=move || cards.get().into_iter().enumerate()
                                 key=|(index, clip)| (*index, clip.id)
                                 children=move |(index, clip)| {
                                     let clip_id = clip.id;
-                                    let live_clip = Memo::new(move |_| clips.with(|items| items.iter().find(|item| item.id == clip_id).cloned()).unwrap_or_else(|| clip.clone()));
+                                    let live_clip = Memo::new(move |_| cards.with(|items| {
+                                        Arc::clone(items.get(index).filter(|item| item.id == clip_id).unwrap_or(&clip))
+                                    }));
                                     view! {
                                         <ClipCard
                                             source=Signal::derive(move || live_clip.with(|item| item.source.clone()))
                                             source_icon=Signal::derive(move || live_clip.with(|item| source_icons.with(|cache| cache.peek(&item.source.bundle_identifier).cloned())))
-                                            age=Signal::derive(move || clips.with(|_| relative_time(live_clip.with(|item| item.last_copied_at))))
-                                            stacked=Signal::derive(move || stack.get().contains(&clip_id))
+                                            age=Signal::derive(move || age_tick.with(|_| relative_time(live_clip.with(|item| item.last_copied_at))))
+                                            queue_position=Memo::new(move |_| stack_positions.with(|positions| positions.get(&clip_id).copied()))
                                             on_activate=activate_clip
-                                            clip=Signal::derive(move || live_clip.get())
-                                            selected=Signal::derive(move || selected_ids.get().contains(&clip_id))
-                                            keyboard_active=Signal::derive(move || selected.get() == index)
+                                            clip=live_clip
+                                            selected=Memo::new(move |_| selected_ids.with(|ids| ids.contains(&clip_id)))
+                                            keyboard_active=Memo::new(move |_| selected.get() == index)
                                             number=index + 1
                                             on_drag=drag_selection
                                             on_context_menu=show_context_menu
@@ -4929,7 +5218,7 @@ pub fn App() -> impl IntoView {
                                                 set_selected.set(index);
                                                 if shift {
                                                     set_selected_ids.set(selection_range(
-                                                        &clips.get_untracked(),
+                                                        &clips.read_untracked(),
                                                         selection_anchor.get_untracked(),
                                                         index,
                                                     ));
@@ -4948,13 +5237,11 @@ pub fn App() -> impl IntoView {
                                                 }
                                             })
                                             on_toggle_stack=toggle_stack
-                                            preview_asset=Signal::derive(move || {
-                                                previews
-                                                    .get()
-                                                    .get(&clip_id)
+                                            preview_asset=Memo::new(move |_| previews.with(|cache| {
+                                                cache.get(&clip_id)
                                                     .filter(|preview| preview.media_type.starts_with("image/"))
                                                     .cloned()
-                                            })
+                                            }))
                                         />
                                     }
                                 }
@@ -5346,13 +5633,13 @@ pub fn App() -> impl IntoView {
 
 #[component]
 fn ClipCard(
-    clip: Signal<ClipItem>,
+    clip: Memo<Arc<CardVisual>>,
     age: Signal<String>,
     source: Signal<paste_domain::SourceApplication>,
     source_icon: Signal<Option<String>>,
-    selected: Signal<bool>,
-    keyboard_active: Signal<bool>,
-    stacked: Signal<bool>,
+    selected: Memo<bool>,
+    keyboard_active: Memo<bool>,
+    queue_position: Memo<Option<usize>>,
     number: usize,
     on_select: Callback<(bool, bool)>,
     on_activate: Callback<(ClipId, bool)>,
@@ -5364,7 +5651,7 @@ fn ClipCard(
     drop_position: Signal<Option<bool>>,
     on_locate: Callback<ClipId>,
     locatable: Signal<bool>,
-    preview_asset: Signal<Option<PreviewResult>>,
+    preview_asset: Memo<Option<Arc<PreviewResult>>>,
 ) -> impl IntoView {
     let clip_id = clip.with_untracked(|item| item.id);
     let suppress_drag_click = RwSignal::new(false);
@@ -5385,7 +5672,7 @@ fn ClipCard(
         if keyboard_active.get() {
             classes.push_str(" keyboard-active");
         }
-        if stacked.get() {
+        if queue_position.get().is_some() {
             classes.push_str(" stacked");
         }
         if drop_position.get() == Some(false) {
@@ -5397,28 +5684,9 @@ fn ClipCard(
         classes
     };
     let kind = move || clip.with(|item| kind_label(item.content_kind));
-    let preview = Memo::new(move |_| {
-        clip.with(|item| {
-            if item.searchable_text.trim().is_empty() {
-                item.title.clone()
-            } else {
-                item.searchable_text.clone()
-            }
-        })
-    });
-    let swatch = Memo::new(move |_| {
-        clip.with(|item| crate::card_visual::color_swatch(item.content_kind, &item.searchable_text))
-    });
-    let summary = Memo::new(move |_| {
-        clip.with(|item| {
-            crate::card_visual::text_summary(
-                item.content_kind,
-                &item.searchable_text,
-                crate::i18n::language(),
-            )
-            .unwrap_or_else(|| item.source.display_name.clone())
-        })
-    });
+    let preview = Memo::new(move |_| clip.with(|item| item.preview.clone()));
+    let swatch = Memo::new(move |_| clip.with(|item| item.swatch.clone()));
+    let summary = Memo::new(move |_| clip.with(|item| item.summary.clone()));
     let summary_title = move || summary.get();
     let source_label =
         move || localized_format!("来源：{}", "Source: {}", source.get().display_name);
@@ -5436,7 +5704,11 @@ fn ClipCard(
             aria-colindex=number.to_string()
             aria-selected=move || selected.get().to_string()
             aria-labelledby=format!("clip-title-{clip_id} clip-kind-{clip_id}")
-            aria-describedby=format!("clip-source-{clip_id} clip-summary-{clip_id}")
+            aria-describedby=move || if queue_position.get().is_some() {
+                format!("clip-source-{clip_id} clip-summary-{clip_id} clip-queue-{clip_id}")
+            } else {
+                format!("clip-source-{clip_id} clip-summary-{clip_id}")
+            }
             class=class
             data-drop-clip=clip_id.to_string()
             draggable="false"
@@ -5498,6 +5770,11 @@ fn ClipCard(
                     <strong class="card-kind" id=format!("clip-kind-{clip_id}")>{kind}</strong>
                 </div>
                 <span class="card-time">{move || age.get()}</span>
+                {move || queue_position.get().map(|position| view! {
+                    <span class="queue-position" role="img" id=format!("clip-queue-{clip_id}")
+                        aria-label=move || localized_format!("顺序粘贴第 {position} 项", "Paste queue position {position}")
+                    >{position}</span>
+                })}
             </header>
             <div class="card-content">
                 <strong class="card-title" id=format!("clip-title-{clip_id}") title=move || clip.with(|item| item.title.clone())>{move || clip.with(|item| item.title.clone())}</strong>
@@ -5507,7 +5784,7 @@ fn ClipCard(
                     preview_asset.get().map_or_else(
                         || view! { <p class="card-preview">{move || preview.get()}</p> }.into_any(),
                         |asset| view! {
-                            <img class="card-media" src=asset.data_url alt=move || if clip.with(|item| item.content_kind == ContentKind::Pdf) { t("PDF 首页缩略图") } else { t("剪贴板图片预览") } loading="lazy" draggable="false" />
+                            <img class="card-media" src=asset.data_url.clone() alt=move || if clip.with(|item| item.content_kind == ContentKind::Pdf) { t("PDF 首页缩略图") } else { t("剪贴板图片预览") } loading="lazy" draggable="false" />
                         }.into_any(),
                     )
                 }}
@@ -5542,17 +5819,17 @@ fn ClipCard(
                 })}
                 <button
                     class="stack-toggle"
-                    class:active=move || stacked.get()
+                    class:active=move || queue_position.get().is_some()
                     type="button"
                     tabindex="-1"
                     aria-label=move || clip.with(|item| localized_format!("加入或移出 顺序粘贴：{}", "Add to or remove from paste queue: {}", item.title))
-                    aria-pressed=move || stacked.get().to_string()
+                    aria-pressed=move || queue_position.get().is_some().to_string()
                     title=move || t("加入或移出 顺序粘贴（⌘↩）")
                     on:click=move |event| {
                         event.stop_propagation();
                         on_toggle_stack.run(clip_id);
                     }
-                >"＋"</button>
+                ><span aria-hidden="true">"＋"</span></button>
                 </div>
             </footer>
         </article>
@@ -5610,7 +5887,7 @@ fn PdfDocumentPreview(clip_id: ClipId) -> impl IntoView {
 fn PreviewOverlay(
     clip: Signal<ClipItem>,
     ready: Signal<bool>,
-    preview: Signal<Option<PreviewResult>>,
+    preview: Signal<Option<Arc<PreviewResult>>>,
     loading: Signal<bool>,
     editing: Signal<bool>,
     recognizing: Signal<bool>,
@@ -5647,7 +5924,7 @@ fn PreviewOverlay(
                     let dimensions = format!("{} × {}", asset.pixel_width, asset.pixel_height);
                     view! {
                         <figure class="preview-image">
-                            <img src=asset.data_url alt=t("剪贴板图片完整预览") />
+                            <img src=asset.data_url.clone() alt=t("剪贴板图片完整预览") />
                             <figcaption>{dimensions}</figcaption>
                         </figure>
                     }
@@ -5656,7 +5933,7 @@ fn PreviewOverlay(
                     view! {
                         <iframe
                             class="preview-pdf"
-                            src=asset.data_url
+                            src=asset.data_url.clone()
                             title=move || t("PDF 预览")
                         ></iframe>
                     }

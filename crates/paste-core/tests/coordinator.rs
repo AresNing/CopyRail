@@ -79,7 +79,7 @@ fn stores_a_captured_batch_atomically() {
 }
 
 #[test]
-fn pause_discards_changes_instead_of_capturing_them_after_resume() {
+fn pause_skips_polling_and_resume_discards_the_paused_generation() {
     let source = FakeClipboard {
         polls: VecDeque::from([
             ClipboardPoll::Captured {
@@ -94,10 +94,10 @@ fn pause_discards_changes_instead_of_capturing_them_after_resume() {
     let now = Utc::now();
     coordinator.pause_for(now, Duration::minutes(5));
 
-    assert!(matches!(
+    assert_eq!(
         coordinator.tick(now).expect("paused tick"),
-        CaptureEvent::DiscardedWhilePaused { item_count: 1, .. }
-    ));
+        CaptureEvent::Unchanged
+    );
     coordinator.resume().expect("resume boundary");
     assert_eq!(coordinator.pause_state(), PauseState::Running);
     assert_eq!(

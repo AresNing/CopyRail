@@ -40,6 +40,14 @@ impl FromStr for PinboardId {
     }
 }
 
+/// The rail only needs the ordered labels. Full pinboard reads also count live members.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PinboardTab {
+    pub id: PinboardId,
+    pub name: String,
+    pub color: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Pinboard {
     pub id: PinboardId,

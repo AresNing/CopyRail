@@ -1,4 +1,42 @@
-use paste_domain::{ContentKind, parse_color_code};
+use paste_domain::{ClipId, ClipItem, ContentKind, Language, SourceApplication, parse_color_code};
+
+/// The grid only paints a few lines. Keep full text and representation
+/// metadata in the history model for the editor, reader and native actions.
+#[derive(Debug, Eq, PartialEq)]
+pub struct CardVisual {
+    pub id: ClipId,
+    pub content_kind: ContentKind,
+    pub last_copied_at: chrono::DateTime<chrono::Utc>,
+    pub source: SourceApplication,
+    pub title: String,
+    pub preview: String,
+    pub swatch: Option<(String, &'static str)>,
+    pub summary: String,
+}
+
+impl CardVisual {
+    pub fn from_clip(item: &ClipItem, language: Language) -> Self {
+        let text = &item.searchable_text;
+        let preview = if text.trim().is_empty() {
+            item.title.clone()
+        } else if let Some((end, _)) = text.char_indices().nth(512) {
+            format!("{}…", &text[..end])
+        } else {
+            text.clone()
+        };
+        Self {
+            id: item.id,
+            content_kind: item.content_kind,
+            last_copied_at: item.last_copied_at,
+            source: item.source.clone(),
+            title: item.title.clone(),
+            preview,
+            swatch: color_swatch(item.content_kind, text),
+            summary: text_summary(item.content_kind, text, language)
+                .unwrap_or_else(|| item.source.display_name.clone()),
+        }
+    }
+}
 
 /// Only a canonical, opaque RGB value may enter the inline swatch style.
 /// Unsupported legacy representations remain readable text, never CSS.
@@ -43,6 +81,39 @@ pub fn text_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_excerpts_bound_long_text_without_changing_counts_or_editor_content() {
+        let now = chrono::Utc::now();
+        let mut item = ClipItem {
+            id: ClipId::new(),
+            captured_at: now,
+            last_copied_at: now,
+            source: SourceApplication::unknown(),
+            device: paste_domain::DeviceMetadata {
+                id: paste_domain::DeviceId::new(),
+                display_name: "Synthetic".into(),
+            },
+            content_kind: ContentKind::Text,
+            title: "Example".into(),
+            searchable_text: "中🦀".repeat(256),
+            content_hash: [0; 32],
+            representations: vec![],
+        };
+        let card = CardVisual::from_clip(&item, Language::Chinese);
+        assert_eq!(card.preview, item.searchable_text);
+        assert_eq!(card.summary, "512 字符");
+        item.searchable_text.push_str(&"文".repeat(10_000));
+        let long = CardVisual::from_clip(&item, Language::English);
+        assert_eq!(long.preview, format!("{}…", card.preview));
+        assert_eq!(long.summary, "10512 characters");
+        assert_eq!(item.searchable_text.chars().count(), 10_512);
+        item.searchable_text = "   \n".into();
+        assert_eq!(
+            CardVisual::from_clip(&item, Language::English).preview,
+            item.title
+        );
+    }
 
     #[test]
     fn canonical_color_and_contrasting_ink() {

@@ -220,10 +220,12 @@ pub fn allows_command(command: &str) -> bool {
     matches!(
         command,
         "list_history"
+            | "history_revision"
             | "search_history"
             | "list_search_facets"
             | "history_position"
             | "list_pinboards"
+            | "list_pinboard_tabs"
             | "create_pinboard"
             | "update_pinboard"
             | "reorder_pinboards"
@@ -320,6 +322,8 @@ mod tests {
         }
         for command in [
             "list_history",
+            "history_revision",
+            "list_pinboard_tabs",
             "place_pinboard_clips",
             "start_clip_drag",
             "update_clip_drag_feedback",

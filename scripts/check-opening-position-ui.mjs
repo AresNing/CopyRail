@@ -54,6 +54,25 @@ await withCompiledUiTest(async({page,evaluate,waitFor,fixture,screenshot,artifac
  // Deletion before opening falls back to latest and clears stale filtering.
  await evaluate(`(()=>{const items=window.sourceIconFixture.clips;const id=${saved}.clip_id;items.splice(items.findIndex(c=>c.id===id),1)})()`);await open();
  await waitFor(`document.querySelector('.search-wrap input')?.value==='' && ${active}?.endsWith('000000000001')`);
+ // A clip can disappear after the position lookup but before the page loads.
+ // Once the new page arrives, the fallback selection must save normally.
+ await evaluate(`document.querySelector('[data-drop-board]').click()`);
+ await waitFor(`document.querySelectorAll('.clip-card').length===4 && document.querySelector('.locate-button')`);
+ await waitFor(`${saved}?.context.board != null`);
+ await evaluate(`(() => {
+   const ipc=window.__TAURI__.core, invoke=ipc.invoke;
+   ipc.invoke=async(command,args)=>{
+     const result=await invoke(command,args);
+     if(command==='history_position'){
+       ipc.invoke=invoke;
+       window.sourceIconFixture.clips.splice(result.position,1);
+     }
+     return result;
+   };
+   document.querySelectorAll('.locate-button')[1].click();
+ })()`);
+ await waitFor(`document.querySelectorAll('.clip-card').length===6 && ${saved}?.context.board==null &&
+    ${saved}?.clip_id?.endsWith('000000000001')`);
  // A superseded, delayed open response cannot restore a stale mode/selection.
  await key('End','End',35);await evaluate(`window.openingFixture.delayMs=200;localStorage.setItem('fixture-opening','last');window.beforeOpenCalls=window.openingFixture.calls.filter(c=>c.command==='get_rail_opening').length`);await open();
  await waitFor(`window.openingFixture.calls.filter(c=>c.command==='get_rail_opening').length>window.beforeOpenCalls`);
@@ -64,6 +83,6 @@ await withCompiledUiTest(async({page,evaluate,waitFor,fixture,screenshot,artifac
  await evaluate(`window.dragEventFixture.emit('pasters-close-preview',null)`);
  assert.equal(await evaluate(active),before);
  assert.deepEqual(await fingerprint(),assets);
- await writeFile(join(artifacts,'opening-position-report.json'),JSON.stringify({result:'passed',browser,assetSha256:assets,nativeEndToEnd:false,checks:['independent setting save and failure','Chinese and English','latest on each invocation','stable ID and scrolling','reload bookmark and search','more than 200 newer captures','deleted bookmark fallback','superseded open response','workspace close preserves selection']},null,2)+'\n');
+ await writeFile(join(artifacts,'opening-position-report.json'),JSON.stringify({result:'passed',browser,assetSha256:assets,nativeEndToEnd:false,checks:['independent setting save and failure','Chinese and English','latest on each invocation','stable ID and scrolling','reload bookmark and search','more than 200 newer captures','deleted bookmark fallback','missing locate target releases bookmark','superseded open response','workspace close preserves selection']},null,2)+'\n');
  console.log('Opening position checks passed.');
 });
