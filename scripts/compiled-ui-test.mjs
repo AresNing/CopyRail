@@ -77,11 +77,14 @@ export async function withCompiledUiTest(run) {
     await page('Page.bringToFront');
     await run({ page, evaluate, waitFor, fixture, screenshot, browser: browserVersion.product, artifacts });
   } finally {
-    if (socket?.readyState === WebSocket.OPEN) await send('Browser.close').catch(() => {});
+    const closingBrowser = socket?.readyState === WebSocket.OPEN;
+    if (closingBrowser) await send('Browser.close').catch(() => {});
     socket?.close();
     await Promise.all(children.map(child => new Promise(resolve => {
       if (child.exitCode !== null || child.signalCode !== null) return resolve();
-      child.once('exit', resolve); child.kill('SIGTERM');
+      child.once('exit', resolve);
+      // Let Chrome finish flushing its profile after Browser.close.
+      if (!closingBrowser || child !== children[1]) child.kill('SIGTERM');
       setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); }, 2000).unref();
     })));
     // Chromium descendants can inherit the child's output pipes. Once the
@@ -91,6 +94,7 @@ export async function withCompiledUiTest(run) {
       child.stdout?.destroy();
       child.stderr?.destroy();
     }
-    await rm(profile, { recursive: true, force: true });
+    // Helper processes may still finish a write after the browser exits.
+    await rm(profile, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
   }
 }
