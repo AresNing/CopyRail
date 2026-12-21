@@ -6,7 +6,7 @@
 
 [Visit the CopyRail website](https://aresning.github.io/CopyRail/)
 
-**[Download CopyRail 1.0.0 for Apple Silicon](https://github.com/AresNing/CopyRail/releases/download/v1.0.0/CopyRail_1.0.0_aarch64.dmg)** · [All release files](https://github.com/AresNing/CopyRail/releases/tag/v1.0.0) · [Installation guide](docs/installation.md)
+**[Download the latest CopyRail for Apple Silicon](https://github.com/AresNing/CopyRail/releases/latest)** · [Installation guide](docs/installation.md)
 
 macOS 13+. The download is locally signed, without Apple Developer ID signing or notarization; see the installation guide for first-launch instructions.
 
@@ -145,9 +145,11 @@ Early research explored existing clipboard tools, including Paste. CopyRail now 
 
 ## Website
 
-The English landing page lives in `site/`. Run `node scripts/build-site.mjs` to prepare `target/pages/CopyRail/` and check local asset links and section anchors. Preview it with `python3 -m http.server 4178 --directory target/pages` at `http://localhost:4178/CopyRail/`. The Pages workflow publishes only the prepared website and selected synthetic screenshots to <https://aresning.github.io/CopyRail/> when its source changes on `main`; it can also be run manually. No app build or dependencies are needed. Download URLs are explicit release links in `site/index.html` and should be updated with the visible version and requirements for future releases.
+The English landing page lives in `site/`. Run `node scripts/build-site.mjs` to prepare `target/pages/CopyRail/` and check local asset links and section anchors. Preview it with `python3 -m http.server 4178 --directory target/pages` at `http://localhost:4178/CopyRail/`. The Pages workflow publishes only the prepared website and selected synthetic screenshots to <https://aresning.github.io/CopyRail/> when its source changes on `main`; it can also be run manually. No app build or dependencies are needed. Download links follow the latest stable GitHub Release.
 
 ## Build the downloadable release
+
+[Release automation](docs/release-ci.md) runs on pull requests and publishes verified builds from main.
 
 For every GitHub Release, put the full **English** notes first and **简体中文** notes second, under explicit language headings. Keep version facts, installation requirements and limitations consistent across both sections. After publishing or editing, read the release back from GitHub to verify the order. Editing release notes alone does not rebuild binaries or change tags.
 

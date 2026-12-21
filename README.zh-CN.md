@@ -6,7 +6,7 @@
 
 **在本机保存、查找和整理复制内容的 macOS 剪贴板工作区。**
 
-**[下载 CopyRail 1.0.0（Apple Silicon）](https://github.com/AresNing/CopyRail/releases/download/v1.0.0/CopyRail_1.0.0_aarch64.dmg)** · [全部发布文件](https://github.com/AresNing/CopyRail/releases/tag/v1.0.0) · [安装说明](docs/installation.md)
+**[下载最新版 CopyRail（Apple Silicon）](https://github.com/AresNing/CopyRail/releases/latest)** · [安装说明](docs/installation.md) · [自动发布流程](docs/release-ci.md)
 
 需要 macOS 13 或更新版本。安装包采用本地签名，未经 Apple Developer ID 签名和公证，首次打开方式见安装说明。
 

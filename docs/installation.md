@@ -1,12 +1,12 @@
-# Install CopyRail 1.0.0
+# Install CopyRail
 
-[Download v1.0.0](https://github.com/AresNing/CopyRail/releases/tag/v1.0.0)
+[Download the latest release](https://github.com/AresNing/CopyRail/releases/latest)
 
 ## English
 
-**Requirements:** Apple Silicon Mac (M1 or later), macOS 13 or later. Intel, Windows and Linux installers are not included. Native acceptance was performed on macOS 26.5.1; older supported deployment targets have not been individually tested.
+**Requirements:** Apple Silicon Mac (M1 or later), macOS 13 or later. Intel, Windows and Linux installers are not included. See the verification record for the tested configurations.
 
-1. Download `CopyRail_1.0.0_aarch64.dmg` from this repository's release page.
+1. Download `CopyRail_<version>_aarch64.dmg` from this repository's release page.
 2. Quit any running CopyRail before updating. Open the disk image and drag **CopyRail.app** into **Applications**. Eject the disk image, then open CopyRail from Applications.
 3. The app uses local ad-hoc signing and **has not been Developer ID-signed or notarized by Apple**. If macOS blocks it as an unidentified developer, check that it came from this release, then use **System Settings → Privacy & Security → Open Anyway** after the first launch attempt. See [Apple's instructions](https://support.apple.com/en-gb/guide/mac-help/mh40616/mac). Do not disable Gatekeeper globally.
 4. Press `⇧⌘V` to open the rail. If another app uses that shortcut, use the CopyRail menu bar entry and check Settings → Shortcuts.
@@ -18,9 +18,9 @@ Updating retains the existing `io.pasters.desktop` application identity and loca
 
 ## 简体中文
 
-**系统要求：** Apple Silicon Mac（M1 或更新芯片），macOS 13 或更新版本。本次不提供 Intel、Windows 或 Linux 安装包。原生验证在 macOS 26.5.1 完成，较旧系统尚未逐一实测。
+**系统要求：** Apple Silicon Mac（M1 或更新芯片），macOS 13 或更新版本。本次不提供 Intel、Windows 或 Linux 安装包。实测环境见仓库中的验证记录。
 
-1. 从上方 Release 下载 `CopyRail_1.0.0_aarch64.dmg`。
+1. 从上方 Release 下载 `CopyRail_<version>_aarch64.dmg`。
 2. 更新前先退出 CopyRail。打开 DMG，把 **CopyRail.app** 拖入 **Applications（应用程序）**，推出磁盘映像，再从应用程序目录启动。
 3. 此包采用本地签名，**没有 Apple Developer ID 签名或公证**。若首次打开被提示开发者无法验证，确认下载来源后，在 **系统设置 → 隐私与安全性 → 仍要打开** 中允许本次应用。详见 [Apple 官方说明](https://support.apple.com/en-gb/guide/mac-help/mh40616/mac)，无需关闭系统全局安全检查。
 4. 使用 `⇧⌘V` 打开主界面。若快捷键冲突，可通过菜单栏打开并在「设置 → 快捷键」中查看状态。
