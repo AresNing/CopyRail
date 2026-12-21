@@ -79,12 +79,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          failed=0
           for test in scripts/check-*-ui.mjs; do
             case "$test" in scripts/check-keyboard-ui.mjs|scripts/check-window-grid-ui.mjs) continue ;; esac
             echo "::group::$test"
-            node "$test"
+            if ! node "$test"; then
+              echo "::error file=$test::Compiled UI suite failed"
+              failed=1
+            fi
             echo "::endgroup::"
           done
+          exit "$failed"
       - name: Package and verify Apple Silicon downloads
         run: python3 scripts/package-release.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
